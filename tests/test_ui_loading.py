@@ -20,17 +20,25 @@ def app():
 
 
 @pytest.fixture
-def window(app):
+def window(app, monkeypatch):
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "question",
+        lambda *args, **kwargs: main_window_module.QMessageBox.No,
+    )
     instance = MainWindow()
     yield instance
     instance.close()
 
 
-def _open(window, monkeypatch, path):
+def _open(window, monkeypatch, path, *, project_response=None):
     monkeypatch.setattr(
         main_window_module.QMessageBox,
         "question",
-        lambda *args, **kwargs: main_window_module.QMessageBox.No,
+        lambda *args, **kwargs: (
+            main_window_module.QMessageBox.No
+            if project_response is None else project_response
+        ),
     )
     monkeypatch.setattr(
         main_window_module.QFileDialog,
@@ -67,7 +75,7 @@ def _visible_state(window):
     )
 
 
-def test_valid_dataset_commits_and_opening_does_not_create_project_store(
+def test_valid_dataset_commits_into_provenance_preserving_quick_session(
     window, monkeypatch, tmp_path
 ):
     values = np.arange(12, dtype=np.float32).reshape(3, 4)
@@ -92,7 +100,10 @@ def test_valid_dataset_commits_and_opening_does_not_create_project_store(
     assert "Channel orientation: channels on axis 0 [CONFIRMED]" in window.profile_view.toPlainText()
     assert window.figure.axes[-1].get_xlabel() == "Sample index"
     assert not (tmp_path / ".recording_neuroscope").exists()
-    assert window.store is None
+    assert window.store is not None
+    assert window._quick_session_root == window.store.root
+    assert "Quick session" in window.project_path_label.text()
+    assert window.save_session_button.isEnabled()
 
 
 def test_multichannel_selection_updates_stacked_plot_without_changing_time(
@@ -117,9 +128,9 @@ def test_multichannel_selection_updates_stacked_plot_without_changing_time(
     assert (window.navigation_state.visible_window.start,
             window.navigation_state.visible_window.stop) == (2, 7)
     assert len(window.figure.axes) == 2
-    assert [axis.get_title() for axis in window.figure.axes] == [
-        "Channel 0 (original index)",
-        "Channel 2 (original index)",
+    assert [axis.get_title(loc="left") for axis in window.figure.axes] == [
+        "Ch 0",
+        "Ch 2",
     ]
     np.testing.assert_array_equal(
         window.figure.axes[0].lines[0].get_ydata(), values[0, 2:7]
@@ -226,7 +237,10 @@ def test_new_dataset_resets_navigation_state_and_failed_load_preserves_it(
         "getItem",
         lambda *args, **kwargs: ("Axis 0 (rows are channels)", True),
     )
-    _open(window, monkeypatch, second_path)
+    _open(
+        window, monkeypatch, second_path,
+        project_response=main_window_module.QMessageBox.Yes,
+    )
     assert window.navigation_state.selected_channels == (0, 1)
     assert (window.navigation_state.visible_window.start,
             window.navigation_state.visible_window.stop) == (0, 6)
@@ -302,7 +316,7 @@ def test_cursor_uses_confirmed_seconds_but_original_value_when_reduced(
     )
     axis = window.figure.axes[0]
     assert len(axis.lines[0].get_xdata()) < len(values)
-    assert "min/max envelope (display only)" in axis.get_title()
+    assert "min/max envelope (display only)" in axis.get_title(loc="left")
     window._on_cursor_motion(
         SimpleNamespace(inaxes=axis, xdata=4321 / 1000)
     )
@@ -340,6 +354,113 @@ def test_resize_and_zoom_adapt_render_representation_and_reuse_unchanged_cache(
     assert (window.navigation_state.visible_window.start,
             window.navigation_state.visible_window.stop) == (100, 130)
     assert len(window.figure.axes[0].lines[0].get_xdata()) == 30
+
+
+def test_sixteen_channel_view_is_scrollable_with_compact_identifiers(
+    window, monkeypatch, tmp_path
+):
+    values = np.arange(16 * 300, dtype=np.float64).reshape(16, 300)
+    path = tmp_path / "sixteen-channels.npy"
+    np.save(path, values)
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: ("Axis 0 (rows are channels)", True),
+    )
+    _open(window, monkeypatch, path)
+
+    assert len(window.figure.axes) == 16
+    assert window.canvas.minimumHeight() >= 16 * 135
+    assert window.figure.axes[0].get_title(loc="left") == "Ch 0"
+    assert all("Time" not in axis.get_xlabel() for axis in window.figure.axes[:-1])
+    assert "Sample index" == window.figure.axes[-1].get_xlabel()
+
+
+def test_channel_zoom_is_independent_until_explicit_synchronization(
+    window, monkeypatch, tmp_path
+):
+    path = tmp_path / "independent.npy"
+    np.save(path, np.arange(2 * 20, dtype=np.float64).reshape(2, 20))
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: ("Axis 0 (rows are channels)", True),
+    )
+    _open(window, monkeypatch, path)
+
+    assert not window.sync_x_axes_check.isChecked()
+    window.figure.axes[0].set_xlim(2, 7)
+    assert window.figure.axes[0].get_xlim() == (2.0, 7.0)
+    assert window.figure.axes[1].get_xlim() == (0.0, 20.0)
+    assert (window.navigation_state.visible_window.start,
+            window.navigation_state.visible_window.stop) == (2, 7)
+
+    window.sync_x_axes_check.setChecked(True)
+    assert window.figure.axes[1].get_xlim() == (2.0, 7.0)
+    window.figure.axes[1].set_xlim(4, 9)
+    assert window.figure.axes[0].get_xlim() == (4.0, 9.0)
+    assert window.figure.axes[1].get_xlim() == (4.0, 9.0)
+
+
+def test_collapsible_panels_resize_and_context_controls_preserve_state(window, app):
+    window.resize(960, 600)
+    window.show()
+    app.processEvents()
+    window.main_splitter.setSizes([285, 675])
+    app.processEvents()
+    narrow_sizes = window.main_splitter.sizes()
+    assert narrow_sizes[0] >= 255
+    assert narrow_sizes[1] > 0
+    window.resize(1280, 800)
+    app.processEvents()
+    window.main_splitter.setSizes([360, 920])
+    app.processEvents()
+    assert window.main_splitter.sizes()[0] > narrow_sizes[0]
+
+    window.chat_history.setPlainText("conversation retained")
+    window.assistant_toggle_button.setChecked(False)
+    assert window._assistant_panel_collapsed
+    window.assistant_toggle_button.setChecked(True)
+    assert not window._assistant_panel_collapsed
+    assert window.chat_history.toPlainText() == "conversation retained"
+
+    window.sidebar_toggle_button.click()
+    assert window._sidebar_collapsed
+    window.sidebar_toggle_button.click()
+    assert not window._sidebar_collapsed
+    for index in range(window.workspace_tabs.count()):
+        window.workspace_tabs.setCurrentIndex(index)
+        assert window.sidebar_tabs.currentIndex() == index
+
+
+def test_quick_session_can_be_saved_as_reopenable_project(
+    window, monkeypatch, tmp_path
+):
+    path = tmp_path / "quick.npy"
+    np.save(path, np.arange(20, dtype=np.float64))
+    _open(window, monkeypatch, path)
+    quick_root = window._quick_session_root
+    assert quick_root is not None
+    window._quick_session_dirty = True
+    monkeypatch.setattr(
+        main_window_module.QFileDialog,
+        "getExistingDirectory",
+        lambda *args, **kwargs: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getText",
+        lambda *args, **kwargs: ("saved-session", True),
+    )
+
+    assert window.save_quick_session_as_project()
+    project_path = tmp_path / "saved-session"
+    assert window.store is not None
+    assert window.store.root == project_path
+    assert window._quick_session_root is None
+    assert window.active_dataset is not None
+    assert main_window_module.ProjectStore.open_existing(project_path).manifest is not None
+    assert not quick_root.exists()
 
 
 def test_cancelled_orientation_preserves_all_visible_state(

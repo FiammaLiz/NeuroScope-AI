@@ -39,11 +39,21 @@ def app():
 
 
 @pytest.fixture
-def window(app):
+def window(app, monkeypatch):
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.No,
+    )
     instance = MainWindow()
     yield instance
     if instance._execution_in_flight:
         _wait_for_worker(instance, app)
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.No,
+    )
     instance.close()
     app.processEvents()
 
@@ -133,6 +143,8 @@ def _install_configured_dataset(
 
 
 def _select_project(window: MainWindow, path: Path):
+    if window._quick_session_root is not None:
+        window._discard_quick_session()
     window.store = ProjectStore(path)
     window.project_path_label.setText(str(path))
     window.operation_runner = OperationRunner(
@@ -240,7 +252,7 @@ def test_prepare_is_side_effect_free_and_binds_visible_interval(window, tmp_path
     assert metadata["units"].value is None
     assert metadata["units"].status.value == "unknown"
     assert "sampling_rate_hz" in review and "metadata snapshot" in review
-    assert window.approve_button.isEnabled() is False  # no project selected
+    assert window.approve_button.isEnabled() is True  # quick-session store is active
 
 
 def test_parameter_change_invalidates_prepared_approval(window, tmp_path):
@@ -266,23 +278,62 @@ def test_invalid_gui_parameter_is_rejected_before_preparation(window, tmp_path):
     assert "threshold_sd must be a numeric value" in window.operation_review.toPlainText().lower()
 
 
-def test_approval_requires_a_project_and_does_not_execute(window, tmp_path, monkeypatch):
-    _install_dataset(window, np.zeros(40), tmp_path)
+def test_analysis_runs_in_quick_session_with_the_normal_approval_gate(
+    window, tmp_path, monkeypatch, app
+):
+    values = np.random.default_rng(42).normal(0, 0.1, 80)
+    values[32] = -8
+    _install_dataset(window, values, tmp_path)
+    assert window._quick_session_root is not None
+    assert window.store is not None
     calls = []
-    monkeypatch.setattr(window.operation_runner, "execute", lambda *args: calls.append(args))
-    messages = []
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "information",
-        lambda *args: messages.append(args),
-    )
     window.prepare_spike_detection()
-
-    window.approve_and_run()
-
-    assert calls == []
-    assert messages
     assert window._prepared_execution is not None
+    assert calls == []
+    _approve_dialogs(monkeypatch)
+    window.approve_and_run()
+    _wait_for_worker(window, app)
+
+    assert window._current_record is not None
+    assert window.store.load_execution_history()[0]["status"] == "succeeded"
+    assert window._quick_session_dirty
+
+
+def test_waveform_millisecond_windows_require_confirmed_rate_and_round_half_up(
+    window, tmp_path
+):
+    _install_configured_dataset(
+        window, np.zeros(100), tmp_path, fs=1000
+    )
+    window.waveform_window_units.setCurrentIndex(
+        window.waveform_window_units.findData("milliseconds")
+    )
+    window.waveform_pre_samples.setText("1.5")
+    window.waveform_post_samples.setText("2.49")
+    assert window._waveform_window_sample_counts() == (2, 2)
+    assert "5 samples" in window.waveform_length_label.text()
+
+    window.waveform_window_units.setCurrentIndex(
+        window.waveform_window_units.findData("samples")
+    )
+    window.waveform_pre_samples.setText("3")
+    window.waveform_post_samples.setText("4")
+    assert window._waveform_window_sample_counts() == (3, 4)
+
+
+def test_waveform_millisecond_windows_are_unavailable_without_confirmed_rate(
+    window, tmp_path
+):
+    _install_configured_dataset(
+        window, np.zeros(100), tmp_path, fs=None
+    )
+    window.waveform_window_units.setCurrentIndex(
+        window.waveform_window_units.findData("milliseconds")
+    )
+    window.waveform_pre_samples.setText("1")
+    window.waveform_post_samples.setText("1")
+    with pytest.raises(ValueError, match="confirmed sampling rate"):
+        window._waveform_window_sample_counts()
 
 
 def test_signal_kind_becomes_confirmed_only_after_researcher_yes(window, tmp_path, monkeypatch):
