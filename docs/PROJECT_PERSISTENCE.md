@@ -26,12 +26,13 @@ Back up the complete project folder while NeuroScope is closed. This includes th
 
 ## Desktop walkthrough
 
-1. Create a project and load a dataset.
-2. Run only reviewed and approved analyses; execution records and artifacts are stored in the selected project.
-3. Close NeuroScope after active executions and artifact reads finish.
-4. Start NeuroScope and select **Open project**.
-5. Inspect the recovered detector, waveform, ISI and MUAtrace entries. They are historical results; opening them does not execute an operation.
-6. Load the original dataset when sample navigation is needed, review the source comparison, and explicitly confirm a reconnect. Old session references remain invalid; the current application uses the new registration.
+1. Load a dataset. NeuroScope creates a temporary quick-session project store automatically; no persistent project needs to be created first.
+2. Prepare and explicitly approve analyses. Execution records and artifacts use the same stores and schemas as a persistent project.
+3. Select **Save session as project**, then choose a new parent folder and project-folder name. The store is copied and validated before the application changes its active label. The source recording is not copied. Existing target folders are refused.
+4. If closing with unsaved quick-session analysis results or project-library changes, choose to save, discard, or cancel closing. Discard removes only the application-created temporary store; persistent projects are not removed.
+5. Start NeuroScope and select **Open project**.
+6. Inspect recovered detector, waveform, ISI and MUAtrace entries. They are historical results; opening them does not execute an operation.
+7. Load the original dataset when sample navigation is needed, review the source comparison, and explicitly confirm a reconnect. Old session references remain invalid; the current application uses the new registration.
 
 ## Known limitations
 
