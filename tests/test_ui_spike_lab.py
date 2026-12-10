@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -25,7 +26,7 @@ from neuroscope.data.hdf5_source import open_matlab_v73
 from neuroscope.data_access import DatasetAccessError
 from neuroscope.dataset_loading import PreparedDataset, prepare_dataset
 from neuroscope.domain import DatasetProfile
-from neuroscope.exploration import DatasetExploration
+from neuroscope.exploration import DatasetExploration, SampleWindow
 from neuroscope.memory.project_store import ProjectStore
 from neuroscope.ui import main_window as main_window_module
 from neuroscope.ui.main_window import MainWindow
@@ -205,6 +206,21 @@ def _wait_for_view(window: MainWindow, app: QApplication, name: str, timeout: fl
     }[name] is not None, f"{name} artifact worker did not finish: {label}"
 
 
+def _wait_for_view_name(window: MainWindow, app: QApplication, name: str, timeout: float = 8.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        running = any(
+            worker._view_name == name and thread.isRunning()
+            for thread, worker in window._view_workers
+        )
+        if not running:
+            app.processEvents()
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"{name} preview worker did not finish")
+
+
 def _zero_noise_signed_signal() -> np.ndarray:
     values = np.tile(np.asarray([-0.1, 0.1]), 50).astype(np.float64)
     values[25] = 2.0
@@ -253,6 +269,108 @@ def test_prepare_is_side_effect_free_and_binds_visible_interval(window, tmp_path
     assert metadata["units"].status.value == "unknown"
     assert "sampling_rate_hz" in review and "metadata snapshot" in review
     assert window.approve_button.isEnabled() is True  # quick-session store is active
+
+
+def test_signal_interval_selection_is_original_sample_based_and_binds_analysis(
+    window, tmp_path
+):
+    values = np.random.default_rng(217).normal(0, 0.1, 120)
+    _install_dataset(window, values, tmp_path, fs=1000)
+    axis = window.figure.axes[0]
+    window.interval_select_button.setChecked(True)
+    window._on_plot_button_press(SimpleNamespace(inaxes=axis, xdata=0.020, button=1))
+    window._on_plot_button_release(SimpleNamespace(inaxes=axis, xdata=0.059, button=1))
+
+    assert window.scientific_selection.analysis_interval == SampleWindow(20, 60)
+    assert window.scientific_selection.viewport == SampleWindow(0, 120)
+    window.navigation_state.zoom(70, 100)
+    window._redraw_navigation_view()
+    assert window.scientific_selection.analysis_interval == SampleWindow(20, 60)
+    window.prepare_spike_detection()
+    assert window._prepared_execution is not None
+    assert window._prepared_execution.input_data.signal.sample_interval == SampleInterval(
+        start=20, stop=60
+    )
+    prepared = window._prepared_execution
+    window._set_scientific_selection(analysis_interval=SampleWindow(21, 60))
+    assert window._prepared_execution is None
+    assert prepared is not None
+    assert "selected sample interval changed" in window.operation_review.toPlainText().lower()
+
+
+def test_workspace_preview_controls_do_not_invalidate_prepared_analysis(
+    window, tmp_path
+):
+    _install_dataset(window, np.zeros(80), tmp_path)
+    window.prepare_spike_detection()
+    prepared = window._prepared_execution
+    assert prepared is not None
+
+    window.waveform_follow_selection_check.setChecked(False)
+    window.waveform_preview_mode_box.setCurrentIndex(
+        window.waveform_preview_mode_box.findData("segment")
+    )
+    window.isi_follow_selection_check.setChecked(False)
+    window.isi_scope_box.setCurrentIndex(window.isi_scope_box.findData("interval"))
+    window.mua_follow_selection_check.setChecked(False)
+    window.mua_preview_check.setChecked(False)
+
+    assert window._prepared_execution is prepared
+    assert window.approve_button.isEnabled()
+
+
+def test_live_waveform_preview_reads_cursor_segment_without_creating_artifact(
+    window, tmp_path, app
+):
+    values = np.arange(100, dtype=np.float64)
+    _install_dataset(window, values, tmp_path)
+    window.waveform_pre_samples.setText("2")
+    window.waveform_post_samples.setText("3")
+    window.waveform_preview_mode_box.setCurrentIndex(
+        window.waveform_preview_mode_box.findData("segment")
+    )
+    window._set_scientific_selection(cursor_sample_index=40, active_channel_index=0)
+    window._waveform_preview_timer.stop()
+
+    window._start_waveform_preview()
+    _wait_for_view_name(window, app, "waveform_preview")
+
+    assert window._waveform_preview_data["first_sample_index"] == 40
+    np.testing.assert_array_equal(
+        window._waveform_preview_data["traces"][0], values[38:44]
+    )
+    assert "No artifact saved" in window.waveform_preview_status.text()
+    assert window._prepared_execution is None
+    assert window._execution_records == []
+
+
+def test_live_mua_preview_is_bounded_display_only_and_requires_explicit_interval(
+    window, tmp_path, app, monkeypatch
+):
+    values = np.random.default_rng(721).normal(0.0, 0.1, 100)
+    values[42] = -5.0
+    _install_dataset(window, values, tmp_path, fs=1000)
+    window.mua_preview_check.setChecked(True)
+    window.mua_stdmin.setText("-2")
+    window.mua_bandwidth.setText("0.005")
+    window.mua_mode_box.setCurrentIndex(window.mua_mode_box.findData("rel"))
+    window.mua_num_points.setText("50")
+    calls = []
+    monkeypatch.setattr(window.operation_runner, "execute", lambda *args: calls.append(args))
+
+    window._start_mua_preview()
+    assert "explicit interval" in window.mua_preview_status.text()
+    window._set_scientific_selection(analysis_interval=SampleWindow(20, 80))
+    window._mua_preview_timer.stop()
+    window._start_mua_preview()
+    _wait_for_view_name(window, app, "mua_preview")
+
+    assert window._mua_preview_data is not None
+    assert len(window._mua_preview_data) == 1
+    indices = window._mua_preview_data[0]["sample_indices"]
+    assert int(indices.min()) >= 20 and int(indices.max()) < 80
+    assert "No artifact or execution record is created" in window.mua_preview_status.text()
+    assert calls == []
 
 
 def test_parameter_change_invalidates_prepared_approval(window, tmp_path):
