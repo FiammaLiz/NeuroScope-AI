@@ -270,12 +270,16 @@ def test_provider_selector_uses_local_ollama_without_openai_fallback(app, monkey
     MemorySettings.values = {}
     monkeypatch.setattr(main_window_module, "QSettings", MemorySettings)
     window = MainWindow()
+    assert window.openai_config_label.isVisibleTo(window)
+    assert not window.ollama_controls.isVisibleTo(window)
     window.assistant_provider_box.setCurrentIndex(
         window.assistant_provider_box.findData("ollama")
     )
     assert isinstance(window._assistant_provider, main_window_module.OllamaProvider)
     assert not window._assistant_provider.is_configured
     assert "Ollama selected" in window.assistant_status_label.text()
+    assert window.ollama_controls.isVisibleTo(window)
+    assert not window.openai_config_label.isVisibleTo(window)
 
     window.ollama_model_box.addItem("qwen3:4b", "qwen3:4b")
     window.ollama_model_box.setCurrentIndex(0)

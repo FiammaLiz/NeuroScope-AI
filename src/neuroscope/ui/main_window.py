@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import html
 import json
+import math
+import shutil
+import tempfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
@@ -10,7 +14,7 @@ from uuid import UUID, uuid4
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -129,7 +133,7 @@ from ..dataset_loading import (
     plot_axis_labels,
     prepare_dataset,
 )
-from ..exploration import DatasetExploration, MetadataStatus
+from ..exploration import DatasetExploration, MetadataStatus, SampleWindow
 from ..memory.project_store import ProjectStore
 from ..mua_artifacts import MUAArtifactStore
 from ..navigation import NavigationState
@@ -139,6 +143,8 @@ from ..rendering import (
     render_exploration_signal,
     sample_index_from_coordinate,
 )
+from .interactive_preview import isi_preview, mua_preview, waveform_preview
+from .scientific_selection import ScientificSelectionState
 
 
 class _OperationWorker(QObject):
@@ -589,8 +595,17 @@ class MainWindow(QMainWindow):
         self._isi_artifact_view: dict[str, object] | None = None
         self._mua_artifact_view: dict[str, object] | None = None
         self._mua_selection_views: list[dict[str, object]] = []
-        self._view_generations = {"waveform": 0, "isi": 0, "mua": 0}
+        self._view_generations = {
+            "waveform": 0, "isi": 0, "mua": 0,
+            "waveform_preview": 0, "mua_preview": 0,
+        }
         self._view_workers: list[tuple[QThread, _ViewWorker]] = []
+        self.scientific_selection = ScientificSelectionState()
+        self._waveform_preview_data: dict[str, object] | None = None
+        self._mua_preview_data: tuple[dict[str, object], ...] | None = None
+        self._preview_pending = {"waveform_preview": False, "mua_preview": False}
+        self._preview_generation = 0
+        self._interval_drag_start: int | None = None
         self._result_stale = False
         self._dataset_generation = 0
         self._worker_thread: QThread | None = None
@@ -642,12 +657,32 @@ class MainWindow(QMainWindow):
         self._render_cache_key: tuple[object, ...] | None = None
         self._rendered_visible_window = None
         self._render_cache: dict[int, RenderedSignal] = {}
+        self._axis_windows: dict[int, SampleWindow] = {}
+        self._independently_zoomed_channels: set[int] = set()
+        self._independent_axis_mode = False
+        self._render_windows: dict[int, tuple[int, int, int]] = {}
         self._plot_channel_by_axis = {}
         self._cursor_lines = {}
         self._event_scatters = {}
-        # A store is assigned only by an explicit project action, never on load.
+        self._scatter_events = {}
+        self._selected_event_artists = {}
+        self._interval_patches = {}
+        # Quick sessions use the same project store and approval runner as projects.
         self.store: ProjectStore | None = None
+        self._quick_session_root: Path | None = None
+        self._quick_session_dirty = False
+        self._sidebar_collapsed = False
+        self._assistant_panel_collapsed = False
+        self._assistant_splitter_sizes = [650, 260]
         self._literature_store: LiteratureLibraryStore | None = None
+        self._waveform_preview_timer = QTimer(self)
+        self._waveform_preview_timer.setSingleShot(True)
+        self._waveform_preview_timer.setInterval(90)
+        self._waveform_preview_timer.timeout.connect(self._start_waveform_preview)
+        self._mua_preview_timer = QTimer(self)
+        self._mua_preview_timer.setSingleShot(True)
+        self._mua_preview_timer.setInterval(220)
+        self._mua_preview_timer.timeout.connect(self._start_mua_preview)
         self._build_ui()
         self._refresh_literature_libraries()
         self._update_assistant_provider_status()
@@ -666,10 +701,21 @@ class MainWindow(QMainWindow):
         self.open_project_button.clicked.connect(self.open_project)
         self.project_label = QLabel("No dataset loaded")
         self.project_path_label = QLabel("No project selected")
+        self.save_session_button = QPushButton("Save session as project")
+        self.save_session_button.setEnabled(False)
+        self.save_session_button.clicked.connect(self.save_quick_session_as_project)
+        self.sidebar_toggle_button = QPushButton("Hide controls")
+        self.sidebar_toggle_button.clicked.connect(self._toggle_sidebar_panel)
         top.addWidget(self.load_button)
         top.addWidget(self.project_label, 1)
+        top.addWidget(self.save_session_button)
+        top.addWidget(self.sidebar_toggle_button)
         top.addWidget(self.open_project_button)
         top.addWidget(self.project_button)
+        self.assistant_toggle_button = QPushButton("Hide assistant")
+        self.assistant_toggle_button.setCheckable(True)
+        self.assistant_toggle_button.setChecked(True)
+        top.addWidget(self.assistant_toggle_button)
         layout.addLayout(top)
         project_row = QHBoxLayout()
         project_row.addWidget(QLabel("Project storage:"))
@@ -677,7 +723,10 @@ class MainWindow(QMainWindow):
         layout.addLayout(project_row)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setObjectName("mainWorkspaceSplitter")
+        splitter.setChildrenCollapsible(False)
         left_content = QWidget(); left_layout = QVBoxLayout(left_content)
+        left_content.setMinimumWidth(255)
         left_layout.addWidget(QLabel("Dataset information"))
         self.profile_view = QTextEdit(); self.profile_view.setReadOnly(True)
         left_layout.addWidget(self.profile_view)
@@ -700,7 +749,36 @@ class MainWindow(QMainWindow):
         display_actions.addWidget(self.select_all_channels_button)
         display_actions.addWidget(self.clear_channels_button)
         left_layout.addLayout(display_actions)
-        left_layout.addWidget(QLabel("Interactive spike lab"))
+
+        self.sidebar_tabs = QTabWidget()
+        left_layout.addWidget(self.sidebar_tabs, 1)
+        self.detector_controls_page = QWidget()
+        self.detector_controls_layout = QVBoxLayout(self.detector_controls_page)
+        self.waveform_controls_page = QWidget()
+        self.waveform_controls_layout = QVBoxLayout(self.waveform_controls_page)
+        self.isi_controls_page = QWidget()
+        self.isi_controls_layout = QVBoxLayout(self.isi_controls_page)
+        self.mua_controls_page = QWidget()
+        self.mua_controls_layout = QVBoxLayout(self.mua_controls_page)
+        self.workspace_control_placeholders = {}
+        for title, message in (
+            ("Waveforms", "Waveform controls are beside the interactive waveform view."),
+            ("ISIs", "ISI controls and previews are in the ISIs workspace."),
+            ("MUAtrace", "MUAtrace controls and previews are in the MUAtrace workspace."),
+        ):
+            placeholder = QWidget()
+            placeholder_layout = QVBoxLayout(placeholder)
+            placeholder_layout.addWidget(QLabel(message))
+            placeholder_layout.addStretch(1)
+            self.workspace_control_placeholders[title] = placeholder
+        self.pipeline_controls_page = QWidget()
+        pipeline_controls_layout = QVBoxLayout(self.pipeline_controls_page)
+        pipeline_controls_layout.addWidget(QLabel("Pipeline editing and review are available in the Pipelines workspace tab."))
+        pipeline_controls_layout.addStretch(1)
+        self.literature_controls_page = QWidget()
+        literature_controls_layout = QVBoxLayout(self.literature_controls_page)
+        literature_controls_layout.addWidget(QLabel("Literature library and search controls are available in the Literature workspace tab."))
+        literature_controls_layout.addStretch(1)
         self.detector_box = QComboBox()
         self.detector_box.addItem("Negative MAD detector", NEGATIVE_DETECTOR_ID)
         self.detector_box.addItem("Signed-peak detector", SIGNED_PEAK_ID)
@@ -728,15 +806,16 @@ class MainWindow(QMainWindow):
         self.operation_review = QTextEdit()
         self.operation_review.setReadOnly(True)
         self.operation_review.setPlaceholderText("Prepare an operation to review its inputs and warnings.")
-        left_layout.addWidget(QLabel("Channel")); left_layout.addWidget(self.channel_box)
-        left_layout.addWidget(QLabel("Detector")); left_layout.addWidget(self.detector_box)
-        left_layout.addWidget(self.detector_explanation)
+        detector_layout = self.detector_controls_layout
+        detector_layout.addWidget(QLabel("Channel")); detector_layout.addWidget(self.channel_box)
+        detector_layout.addWidget(QLabel("Detector")); detector_layout.addWidget(self.detector_box)
+        detector_layout.addWidget(self.detector_explanation)
         self.negative_controls = QWidget()
         negative_layout = QVBoxLayout(self.negative_controls)
         negative_layout.setContentsMargins(0, 0, 0, 0)
         negative_layout.addWidget(QLabel("threshold_sd (negative MAD multiplier; dimensionless)"))
         negative_layout.addWidget(self.threshold)
-        left_layout.addWidget(self.negative_controls)
+        detector_layout.addWidget(self.negative_controls)
         self.signed_controls = QWidget()
         signed_layout = QVBoxLayout(self.signed_controls)
         signed_layout.setContentsMargins(0, 0, 0, 0)
@@ -747,14 +826,11 @@ class MainWindow(QMainWindow):
         signed_layout.addWidget(QLabel("Noise override (amplitude units; absolute mode only)"))
         signed_layout.addWidget(self.noise_override)
         signed_layout.addWidget(self.polarity_label)
-        left_layout.addWidget(self.signed_controls)
+        detector_layout.addWidget(self.signed_controls)
         actions = QHBoxLayout()
         actions.addWidget(self.prepare_button)
-        actions.addWidget(self.approve_button)
-        left_layout.addLayout(actions)
-        left_layout.addWidget(self.analysis_state_label)
-        left_layout.addWidget(self.operation_review, 1)
-        left_layout.addWidget(QLabel("Detected events (select a row for details)"))
+        detector_layout.addLayout(actions)
+        detector_layout.addWidget(QLabel("Detected events (select a row for details)"))
         self.event_table = QTableWidget(0, 5)
         self.event_table.setHorizontalHeaderLabels(
             ["Event", "Sample", "Channel", "Polarity", "Amplitude"]
@@ -763,28 +839,43 @@ class MainWindow(QMainWindow):
         self.event_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.event_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.event_table.cellClicked.connect(self._select_detected_event)
-        left_layout.addWidget(self.event_table)
+        detector_layout.addWidget(self.event_table)
         self.event_details = QTextEdit()
         self.event_details.setReadOnly(True)
         self.event_details.setMaximumHeight(110)
-        left_layout.addWidget(self.event_details)
+        detector_layout.addWidget(self.event_details)
 
-        left_layout.addWidget(QLabel("Waveform Explorer"))
+        waveform_layout = self.waveform_controls_layout
+
+        waveform_layout.addWidget(QLabel("Waveform Explorer"))
         self.waveform_saved_box = QComboBox()
         self.waveform_saved_box.addItem("Select saved waveform artifact", None)
         self.open_saved_waveform_button = QPushButton("Open saved waveform result")
         self.open_saved_waveform_button.clicked.connect(self.open_saved_waveform_result)
-        left_layout.addWidget(self.waveform_saved_box)
-        left_layout.addWidget(self.open_saved_waveform_button)
+        waveform_layout.addWidget(self.waveform_saved_box)
+        waveform_layout.addWidget(self.open_saved_waveform_button)
         self.waveform_source_box = QComboBox()
         self.waveform_source_box.addItem("Select detector execution", None)
         self.waveform_channel_filter = QComboBox()
         self.waveform_channel_filter.addItem("All detected channels", None)
         self.waveform_only_selected_event = QCheckBox("Extract only the selected event")
+        self.waveform_follow_selection_check = QCheckBox("Follow Signal Explorer selection")
+        self.waveform_follow_selection_check.setChecked(True)
+        self.waveform_preview_mode_box = QComboBox()
+        self.waveform_preview_mode_box.addItem("Selected event", "selected")
+        self.waveform_preview_mode_box.addItem("Signal segment around cursor", "segment")
+        self.waveform_preview_mode_box.addItem("Overlay eligible events", "overlay")
+        self.waveform_preview_mode_box.addItem("Mean of eligible events", "mean")
+        self.waveform_preview_scope_box = QComboBox()
+        self.waveform_preview_scope_box.addItem("All eligible events", "all")
+        self.waveform_preview_scope_box.addItem("Events in selected interval", "interval")
+        self.waveform_window_units = QComboBox()
+        self.waveform_window_units.addItem("Samples", "samples")
+        self.waveform_window_units.addItem("Milliseconds (confirmed sampling rate)", "milliseconds")
         self.waveform_pre_samples = QLineEdit()
-        self.waveform_pre_samples.setPlaceholderText("Pre-event samples (required)")
+        self.waveform_pre_samples.setPlaceholderText("Pre-event window (required)")
         self.waveform_post_samples = QLineEdit()
-        self.waveform_post_samples.setPlaceholderText("Post-event samples (required)")
+        self.waveform_post_samples.setPlaceholderText("Post-event window (required)")
         self.waveform_length_label = QLabel("Waveform length: — samples")
         self.prepare_waveforms_button = QPushButton("Prepare Waveform Extraction")
         self.prepare_waveforms_button.clicked.connect(self.prepare_waveform_extraction)
@@ -792,20 +883,41 @@ class MainWindow(QMainWindow):
             self.waveform_source_box,
             self.waveform_channel_filter,
             self.waveform_only_selected_event,
+            self.waveform_follow_selection_check,
+            self.waveform_preview_mode_box,
+            self.waveform_preview_scope_box,
+            self.waveform_window_units,
             self.waveform_pre_samples,
             self.waveform_post_samples,
             self.waveform_length_label,
             self.prepare_waveforms_button,
         ):
-            left_layout.addWidget(widget)
+            waveform_layout.addWidget(widget)
 
-        left_layout.addWidget(QLabel("ISI Explorer"))
+        isi_layout = self.isi_controls_layout
+
+        isi_layout.addWidget(QLabel("ISI Explorer"))
         self.isi_saved_box = QComboBox()
         self.isi_saved_box.addItem("Select saved ISI artifact", None)
         self.open_saved_isi_button = QPushButton("Open saved ISI result")
         self.open_saved_isi_button.clicked.connect(self.open_saved_isi_result)
-        left_layout.addWidget(self.isi_saved_box)
-        left_layout.addWidget(self.open_saved_isi_button)
+        isi_layout.addWidget(self.isi_saved_box)
+        isi_layout.addWidget(self.open_saved_isi_button)
+        self.isi_follow_selection_check = QCheckBox("Follow Signal Explorer selection")
+        self.isi_follow_selection_check.setChecked(True)
+        self.isi_scope_box = QComboBox()
+        self.isi_scope_box.addItem("Complete detector result", "all")
+        self.isi_scope_box.addItem("Selected temporal interval", "interval")
+        self.isi_preview_check = QCheckBox("Interactive ISI preview")
+        self.isi_preview_check.setChecked(True)
+        self.isi_preview_status = QLabel("Select a detection result to preview ISIs.")
+        for widget in (
+            self.isi_follow_selection_check,
+            self.isi_scope_box,
+            self.isi_preview_check,
+            self.isi_preview_status,
+        ):
+            isi_layout.addWidget(widget)
         self.isi_source_box = QComboBox()
         self.isi_source_box.addItem("Select detector execution", None)
         self.isi_polarity_box = QComboBox()
@@ -830,12 +942,13 @@ class MainWindow(QMainWindow):
             self.isi_threshold_units,
             self.prepare_isi_button,
         ):
-            left_layout.addWidget(widget)
-        left_layout.addWidget(QLabel("MUAtrace — original calcMUA"))
-        left_layout.addWidget(QLabel("Channels to calculate (independent per-channel operations)"))
+            isi_layout.addWidget(widget)
+        mua_layout = self.mua_controls_layout
+        mua_layout.addWidget(QLabel("MUAtrace — original calcMUA"))
+        mua_layout.addWidget(QLabel("Channels to calculate (independent per-channel operations)"))
         self.mua_calculation_channels = QListWidget()
         self.mua_calculation_channels.setMaximumHeight(95)
-        left_layout.addWidget(self.mua_calculation_channels)
+        mua_layout.addWidget(self.mua_calculation_channels)
         # Kept as an invisible compatibility selector for existing single-channel UI callers.
         self.mua_channel_box = QComboBox()
         self.mua_channel_box.addItem("Select one source channel", None)
@@ -858,24 +971,51 @@ class MainWindow(QMainWindow):
             self.mua_num_points,
             self.prepare_mua_button,
         ):
-            left_layout.addWidget(widget)
-        left_layout.addWidget(QLabel("Existing MUAtraces to display (visibility only)"))
+            mua_layout.addWidget(widget)
+        mua_layout.addWidget(QLabel("Existing MUAtraces to display (visibility only)"))
         self.mua_display_results = QListWidget()
         self.mua_display_results.setMaximumHeight(105)
-        left_layout.addWidget(self.mua_display_results)
-        left_layout.addWidget(QLabel("MUAtraces to average (explicit scientific inputs)"))
+        mua_layout.addWidget(self.mua_display_results)
+        mua_layout.addWidget(QLabel("MUAtraces to average (explicit scientific inputs)"))
         self.mua_average_inputs = QListWidget()
         self.mua_average_inputs.setMaximumHeight(105)
-        left_layout.addWidget(self.mua_average_inputs)
+        mua_layout.addWidget(self.mua_average_inputs)
         self.prepare_mua_average_button = QPushButton("Prepare Average")
         self.prepare_mua_average_button.clicked.connect(self.prepare_mua_average)
-        left_layout.addWidget(self.prepare_mua_average_button)
+        mua_layout.addWidget(self.prepare_mua_average_button)
+        self.mua_follow_selection_check = QCheckBox("Use selected Signal Explorer channels and interval")
+        self.mua_follow_selection_check.setChecked(True)
+        self.mua_preview_check = QCheckBox("Interactive calcMUA preview for selected interval")
+        self.mua_preview_check.setChecked(True)
+        self.mua_preview_status = QLabel("Select a temporal interval to preview calcMUA.")
+        mua_layout.addWidget(self.mua_follow_selection_check)
+        mua_layout.addWidget(self.mua_preview_check)
+        mua_layout.addWidget(self.mua_preview_status)
+        for label, page in (
+            ("Detections", self.detector_controls_page),
+            ("Waveforms", self.workspace_control_placeholders["Waveforms"]),
+            ("ISIs", self.workspace_control_placeholders["ISIs"]),
+            ("MUAtrace", self.workspace_control_placeholders["MUAtrace"]),
+            ("Pipelines", self.pipeline_controls_page),
+            ("Literature", self.literature_controls_page),
+        ):
+            scroll_page = QScrollArea()
+            scroll_page.setWidgetResizable(True)
+            scroll_page.setWidget(page)
+            self.sidebar_tabs.addTab(scroll_page, label)
         self.waveform_source_box.currentIndexChanged.connect(self._on_waveform_source_changed)
         self.waveform_channel_filter.currentIndexChanged.connect(self._on_waveform_selection_changed)
         self.waveform_only_selected_event.stateChanged.connect(self._on_waveform_selection_changed)
+        self.waveform_follow_selection_check.toggled.connect(self._on_waveform_preview_configuration_changed)
+        self.waveform_preview_mode_box.currentIndexChanged.connect(self._on_waveform_preview_configuration_changed)
+        self.waveform_preview_scope_box.currentIndexChanged.connect(self._on_waveform_preview_configuration_changed)
         self.waveform_pre_samples.textChanged.connect(self._on_waveform_parameter_changed)
         self.waveform_post_samples.textChanged.connect(self._on_waveform_parameter_changed)
+        self.waveform_window_units.currentIndexChanged.connect(self._on_waveform_parameter_changed)
         self.isi_source_box.currentIndexChanged.connect(self._on_isi_source_changed)
+        self.isi_follow_selection_check.toggled.connect(self._on_isi_preview_configuration_changed)
+        self.isi_scope_box.currentIndexChanged.connect(self._on_isi_preview_configuration_changed)
+        self.isi_preview_check.toggled.connect(self._on_isi_preview_toggled)
         self.isi_polarity_box.currentIndexChanged.connect(self._on_isi_parameters_changed)
         self.isi_threshold_enabled.stateChanged.connect(self._on_isi_threshold_toggled)
         self.isi_threshold.textChanged.connect(self._on_isi_parameters_changed)
@@ -885,9 +1025,11 @@ class MainWindow(QMainWindow):
         self.mua_bandwidth.textChanged.connect(self._on_mua_parameters_changed)
         self.mua_mode_box.currentIndexChanged.connect(self._on_mua_parameters_changed)
         self.mua_num_points.textChanged.connect(self._on_mua_parameters_changed)
-        self.mua_calculation_channels.itemChanged.connect(self._on_mua_parameters_changed)
+        self.mua_calculation_channels.itemChanged.connect(self._on_mua_calculation_channels_changed)
         self.mua_display_results.itemChanged.connect(self._on_mua_display_changed)
         self.mua_average_inputs.itemChanged.connect(self._on_mua_average_selection_changed)
+        self.mua_follow_selection_check.toggled.connect(self._on_mua_preview_configuration_changed)
+        self.mua_preview_check.toggled.connect(self._on_mua_preview_toggled)
 
         self.detector_box.currentIndexChanged.connect(self._on_detector_changed)
         self.channel_box.currentIndexChanged.connect(self._on_analysis_channel_changed)
@@ -897,19 +1039,96 @@ class MainWindow(QMainWindow):
         self.signed_mode_box.currentIndexChanged.connect(self._on_signed_mode_changed)
 
         right = QWidget(); right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        review_header = QHBoxLayout()
+        review_header.addWidget(self.analysis_state_label, 1)
+        review_header.addWidget(self.approve_button)
+        review_header.addWidget(self.save_record_button)
+        right_layout.addLayout(review_header)
+        self.operation_review.setMaximumHeight(92)
+        right_layout.addWidget(self.operation_review)
         self.workspace_tabs = QTabWidget()
+        def add_scrollable_workspace_page(page: QWidget, title: str) -> None:
+            """Keep dense analysis pages usable in narrow desktop windows."""
+            scroll_page = QScrollArea()
+            scroll_page.setWidgetResizable(True)
+            scroll_page.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            scroll_page.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            scroll_page.setWidget(page)
+            self.workspace_tabs.addTab(scroll_page, title)
+
         signal_page = QWidget(); signal_layout = QVBoxLayout(signal_page)
         self.figure = Figure(figsize=(7, 4)); self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setMinimumWidth(320)
         self.canvas.mpl_connect("motion_notify_event", self._on_cursor_motion)
+        self.canvas.mpl_connect("button_press_event", self._on_plot_button_press)
+        self.canvas.mpl_connect("button_release_event", self._on_plot_button_release)
+        self.canvas.mpl_connect("pick_event", self._on_spike_pick)
         self.canvas.mpl_connect("resize_event", self._on_canvas_resize)
         self.navigation_toolbar = _FullRecordingToolbar(
             self.canvas, self, self.reset_navigation_view
         )
-        signal_layout.addWidget(self.navigation_toolbar)
-        signal_layout.addWidget(self.canvas, 3)
+        self.sync_x_axes_check = QCheckBox("Synchronize X axes")
+        self.sync_x_axes_check.setChecked(False)
+        self.sync_x_axes_check.setToolTip(
+            "When checked, zooming or panning one channel applies the same sample interval to all displayed channels."
+        )
+        self.sync_x_axes_check.toggled.connect(self._on_axis_sync_changed)
+        signal_layout.addWidget(self.sync_x_axes_check)
+        selection_controls = QVBoxLayout()
+        selection_actions = QHBoxLayout()
+        selection_summary = QHBoxLayout()
+        self.snap_to_event_check = QCheckBox("Snap to nearest detected spike")
+        self.interval_select_button = QPushButton("Select interval")
+        self.interval_select_button.setCheckable(True)
+        self.clear_interval_button = QPushButton("Clear interval")
+        self.clear_interval_button.clicked.connect(self._clear_analysis_interval)
+        self.show_waveform_inspector_check = QCheckBox("Show waveform inspector")
+        self.show_waveform_inspector_check.toggled.connect(self._toggle_waveform_inspector)
+        self.signal_selection_label = QLabel("No active selection")
+        selection_actions.addWidget(self.snap_to_event_check)
+        selection_actions.addWidget(self.interval_select_button)
+        selection_actions.addWidget(self.clear_interval_button)
+        selection_summary.addWidget(self.show_waveform_inspector_check)
+        selection_summary.addWidget(self.signal_selection_label, 1)
+        selection_controls.addLayout(selection_actions)
+        selection_controls.addLayout(selection_summary)
+        signal_layout.addLayout(selection_controls)
+
+        self.signal_content_splitter = QSplitter(Qt.Horizontal)
+        signal_plot_widget = QWidget(); signal_plot_layout = QVBoxLayout(signal_plot_widget)
+        signal_plot_layout.setContentsMargins(0, 0, 0, 0)
+        signal_plot_layout.addWidget(self.navigation_toolbar)
+        self.signal_plot_scroll = QScrollArea()
+        self.signal_plot_scroll.setWidgetResizable(True)
+        self.signal_plot_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.signal_plot_scroll.setWidget(self.canvas)
+        signal_plot_layout.addWidget(self.signal_plot_scroll, 1)
+        self.signal_content_splitter.addWidget(signal_plot_widget)
+        self.waveform_inspector_panel = QWidget()
+        inspector_layout = QVBoxLayout(self.waveform_inspector_panel)
+        self.waveform_inspector_status = QLabel("Move the signal cursor to inspect a waveform segment.")
+        inspector_layout.addWidget(self.waveform_inspector_status)
+        self.waveform_inspector_figure = Figure(figsize=(4, 3))
+        self.waveform_inspector_canvas = FigureCanvasQTAgg(self.waveform_inspector_figure)
+        inspector_layout.addWidget(self.waveform_inspector_canvas, 1)
+        self.waveform_inspector_panel.setVisible(False)
+        self.signal_content_splitter.addWidget(self.waveform_inspector_panel)
+        self.signal_content_splitter.setStretchFactor(0, 3)
+        self.signal_content_splitter.setStretchFactor(1, 1)
+        signal_layout.addWidget(self.signal_content_splitter, 1)
         self.workspace_tabs.addTab(signal_page, "Signal & detections")
 
+        self.snap_to_event_check.toggled.connect(self._on_cursor_mode_changed)
+        self.interval_select_button.toggled.connect(self._on_interval_mode_changed)
+
         waveform_page = QWidget(); waveform_layout = QVBoxLayout(waveform_page)
+        waveform_layout.addWidget(self.waveform_controls_page)
+        self.waveform_preview_status = QLabel("Interactive preview follows the Signal Explorer selection.")
+        waveform_layout.addWidget(self.waveform_preview_status)
+        self.waveform_preview_figure = Figure(figsize=(7, 2.6))
+        self.waveform_preview_canvas = FigureCanvasQTAgg(self.waveform_preview_figure)
+        waveform_layout.addWidget(self.waveform_preview_canvas)
         waveform_controls = QHBoxLayout()
         self.waveform_event_box = QComboBox()
         self.waveform_event_box.setEditable(True)
@@ -948,9 +1167,13 @@ class MainWindow(QMainWindow):
         self.waveform_excluded_table.setHorizontalHeaderLabels(["Event", "Sample", "Reason"])
         self.waveform_excluded_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         waveform_layout.addWidget(self.waveform_excluded_table, 1)
-        self.workspace_tabs.addTab(waveform_page, "Waveforms")
+        add_scrollable_workspace_page(waveform_page, "Waveforms")
 
         isi_page = QWidget(); isi_layout = QVBoxLayout(isi_page)
+        isi_layout.addWidget(self.isi_controls_page)
+        self.isi_preview_figure = Figure(figsize=(7, 2.6))
+        self.isi_preview_canvas = FigureCanvasQTAgg(self.isi_preview_figure)
+        isi_layout.addWidget(self.isi_preview_canvas)
         isi_controls = QHBoxLayout()
         self.isi_group_box = QComboBox()
         self.isi_histogram_bins = QSpinBox(); self.isi_histogram_bins.setRange(1, 500); self.isi_histogram_bins.setValue(50)
@@ -971,10 +1194,16 @@ class MainWindow(QMainWindow):
         self.isi_interval_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.isi_interval_table.cellClicked.connect(self._select_isi_interval)
         isi_layout.addWidget(self.isi_interval_table, 2)
-        self.workspace_tabs.addTab(isi_page, "ISIs")
+        add_scrollable_workspace_page(isi_page, "ISIs")
         mua_page = QWidget(); mua_layout = QVBoxLayout(mua_page)
+        mua_layout.addWidget(self.mua_controls_page)
         self.mua_display_label = QLabel("No calcMUA result selected.")
         mua_layout.addWidget(self.mua_display_label)
+        self.mua_preview_figure = Figure(figsize=(7, 2.6))
+        self.mua_preview_canvas = FigureCanvasQTAgg(self.mua_preview_figure)
+        self.mua_preview_canvas.mpl_connect("button_press_event", self._on_mua_preview_click)
+        self.mua_preview_canvas.mpl_connect("draw_event", self._sync_mua_preview_navigation_limits)
+        mua_layout.addWidget(self.mua_preview_canvas)
         mua_toolbar = QHBoxLayout()
         mua_toolbar.addWidget(QLabel("Trace layout"))
         self.mua_layout_box = QComboBox()
@@ -991,7 +1220,7 @@ class MainWindow(QMainWindow):
         self.mua_canvas.mpl_connect("button_press_event", self._on_mua_plot_click)
         self.mua_canvas.mpl_connect("draw_event", self._sync_mua_navigation_limits)
         mua_layout.addWidget(self.mua_canvas, 1)
-        self.workspace_tabs.addTab(mua_page, "MUAtrace")
+        add_scrollable_workspace_page(mua_page, "MUAtrace")
 
         pipeline_page = QWidget(); pipeline_layout = QVBoxLayout(pipeline_page)
         pipeline_layout.addWidget(QLabel(
@@ -1048,7 +1277,7 @@ class MainWindow(QMainWindow):
         self.pipeline_status.setMaximumHeight(180)
         self.pipeline_status.setPlaceholderText("Validation, node readiness, provenance, and execution status appear here.")
         pipeline_layout.addWidget(self.pipeline_status, 1)
-        self.workspace_tabs.addTab(pipeline_page, "Pipelines")
+        add_scrollable_workspace_page(pipeline_page, "Pipelines")
 
         literature_page = QWidget(); literature_layout = QVBoxLayout(literature_page)
         literature_layout.addWidget(QLabel(
@@ -1125,7 +1354,7 @@ class MainWindow(QMainWindow):
         self.literature_results = QTextEdit(); self.literature_results.setReadOnly(True)
         self.literature_results.setPlaceholderText("Exact retrieved passages and provenance appear here.")
         literature_layout.addWidget(self.literature_results, 3)
-        self.workspace_tabs.addTab(literature_page, "Literature")
+        add_scrollable_workspace_page(literature_page, "Literature")
         self.literature_library_box.itemChanged.connect(self._on_literature_library_selection_changed)
         self.literature_library_box.currentRowChanged.connect(lambda _row: self._refresh_literature_documents())
 
@@ -1141,10 +1370,16 @@ class MainWindow(QMainWindow):
             checkbox.stateChanged.connect(self._render_waveform_view)
         self.waveform_event_box.lineEdit().returnPressed.connect(self._on_waveform_event_search)
         self.isi_group_box.currentIndexChanged.connect(self._reload_isi_view)
-        self.isi_histogram_bins.valueChanged.connect(self._reload_isi_view)
+        self.isi_histogram_bins.valueChanged.connect(self._on_isi_histogram_bins_changed)
         self.isi_page_start.valueChanged.connect(self._reload_isi_view)
-        right_layout.addWidget(self.workspace_tabs, 3)
-        right_layout.addWidget(QLabel("Research assistant"))
+        self.workspace_splitter = QSplitter(Qt.Vertical)
+        self.workspace_splitter.setObjectName("workspaceAssistantSplitter")
+        self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.addWidget(self.workspace_tabs)
+        assistant_panel = QWidget()
+        self.assistant_panel = assistant_panel
+        assistant_layout = QVBoxLayout(assistant_panel)
+        assistant_layout.addWidget(QLabel("Research assistant"))
         provider_row = QHBoxLayout()
         provider_row.addWidget(QLabel("Provider"))
         self.assistant_provider_box = QComboBox()
@@ -1153,7 +1388,7 @@ class MainWindow(QMainWindow):
         provider_index = self.assistant_provider_box.findData(self._assistant_provider_kind)
         self.assistant_provider_box.setCurrentIndex(max(0, provider_index))
         provider_row.addWidget(self.assistant_provider_box, 1)
-        right_layout.addLayout(provider_row)
+        assistant_layout.addLayout(provider_row)
         profile_row = QHBoxLayout()
         profile_row.addWidget(QLabel("Scientific profile"))
         self.assistant_profile_box = QComboBox()
@@ -1167,16 +1402,19 @@ class MainWindow(QMainWindow):
         self.assistant_profile_box.setCurrentIndex(max(0, selected_profile_index))
         self.assistant_profile_box.currentIndexChanged.connect(self._on_assistant_profile_changed)
         profile_row.addWidget(self.assistant_profile_box, 1)
-        right_layout.addLayout(profile_row)
+        assistant_layout.addLayout(profile_row)
         self.assistant_profile_details = QLabel("")
         self.assistant_profile_details.setWordWrap(True)
-        right_layout.addWidget(self.assistant_profile_details)
+        assistant_layout.addWidget(self.assistant_profile_details)
         self.assistant_evidence_status = QLabel("Scientific evidence library: not connected")
-        right_layout.addWidget(self.assistant_evidence_status)
+        assistant_layout.addWidget(self.assistant_evidence_status)
         self._update_assistant_profile_status()
+        self.ollama_controls = QWidget()
+        ollama_layout = QVBoxLayout(self.ollama_controls)
+        ollama_layout.setContentsMargins(0, 0, 0, 0)
         self.ollama_host_input = QLineEdit(self._ollama_host)
         self.ollama_host_input.setPlaceholderText("http://127.0.0.1:11434")
-        right_layout.addWidget(self.ollama_host_input)
+        ollama_layout.addWidget(self.ollama_host_input)
         model_row = QHBoxLayout()
         self.ollama_model_box = QComboBox()
         if self._ollama_model:
@@ -1185,29 +1423,36 @@ class MainWindow(QMainWindow):
         self.ollama_refresh_button.clicked.connect(self.refresh_ollama_models)
         model_row.addWidget(self.ollama_model_box, 1)
         model_row.addWidget(self.ollama_refresh_button)
-        right_layout.addLayout(model_row)
+        ollama_layout.addLayout(model_row)
+        assistant_layout.addWidget(self.ollama_controls)
+        self.openai_config_label = QLabel(
+            "OpenAI uses OPENAI_API_KEY and NEUROSCOPE_OPENAI_MODEL from the environment. "
+            "Credentials are never shown or stored in the project."
+        )
+        self.openai_config_label.setWordWrap(True)
+        assistant_layout.addWidget(self.openai_config_label)
         self.assistant_provider_box.currentIndexChanged.connect(
             self._on_assistant_provider_changed
         )
         self.ollama_model_box.currentIndexChanged.connect(self._on_ollama_model_changed)
         self.ollama_host_input.editingFinished.connect(self._on_ollama_host_changed)
         self.assistant_status_label = QLabel("Offline")
-        right_layout.addWidget(self.assistant_status_label)
+        assistant_layout.addWidget(self.assistant_status_label)
         self.assistant_activity_label = QLabel("Ready")
-        right_layout.addWidget(self.assistant_activity_label)
+        assistant_layout.addWidget(self.assistant_activity_label)
         self.chat_history = QTextEdit(); self.chat_history.setReadOnly(True)
         self.chat_input = QLineEdit(); self.chat_input.setPlaceholderText("Ask about this dataset or its analysis…")
-        right_layout.addWidget(self.chat_history, 1)
+        assistant_layout.addWidget(self.chat_history, 1)
         self.assistant_proposal_list = QListWidget()
         self.assistant_proposal_list.setMaximumHeight(95)
         self.assistant_proposal_list.currentItemChanged.connect(
             self._on_assistant_proposal_selected
         )
-        right_layout.addWidget(self.assistant_proposal_list)
+        assistant_layout.addWidget(self.assistant_proposal_list)
         self.assistant_proposal_details = QTextEdit()
         self.assistant_proposal_details.setReadOnly(True)
         self.assistant_proposal_details.setMaximumHeight(135)
-        right_layout.addWidget(self.assistant_proposal_details)
+        assistant_layout.addWidget(self.assistant_proposal_details)
         proposal_actions = QHBoxLayout()
         self.assistant_approve_button = QPushButton("Review & Approve")
         self.assistant_approve_button.clicked.connect(self._approve_assistant_proposal)
@@ -1215,7 +1460,7 @@ class MainWindow(QMainWindow):
         self.assistant_dismiss_button.clicked.connect(self._dismiss_assistant_proposal)
         proposal_actions.addWidget(self.assistant_approve_button)
         proposal_actions.addWidget(self.assistant_dismiss_button)
-        right_layout.addLayout(proposal_actions)
+        assistant_layout.addLayout(proposal_actions)
         self.chat_input.returnPressed.connect(self.send_chat)
         chat_actions = QHBoxLayout()
         self.assistant_send_button = QPushButton("Send")
@@ -1232,18 +1477,702 @@ class MainWindow(QMainWindow):
         chat_actions.addWidget(self.assistant_cancel_button)
         chat_actions.addWidget(self.assistant_retry_button)
         chat_actions.addWidget(self.assistant_clear_button)
-        right_layout.addWidget(self.chat_input)
-        right_layout.addLayout(chat_actions)
+        assistant_layout.addWidget(self.chat_input)
+        assistant_layout.addLayout(chat_actions)
         self.assistant_cancel_button.setEnabled(False)
         self.assistant_retry_button.setEnabled(False)
         self.assistant_approve_button.setEnabled(False)
         self.assistant_dismiss_button.setEnabled(False)
-        left = QScrollArea()
-        left.setWidgetResizable(True)
-        left.setWidget(left_content)
-        splitter.addWidget(left); splitter.addWidget(right); splitter.setSizes([380, 900])
+        self.workspace_splitter.addWidget(assistant_panel)
+        self.workspace_splitter.setCollapsible(1, True)
+        self.workspace_splitter.setSizes([650, 260])
+        right_layout.addWidget(self.workspace_splitter)
+        splitter.addWidget(left_content); splitter.addWidget(right); splitter.setSizes([350, 930])
+        splitter.setStretchFactor(0, 0); splitter.setStretchFactor(1, 1)
+        splitter.setHandleWidth(8)
+        splitter.setCollapsible(0, True)
+        splitter.setMinimumWidth(0)
+        self.main_splitter = splitter
+        self.assistant_toggle_button.toggled.connect(self._toggle_assistant_panel)
+        self.workspace_tabs.currentChanged.connect(self._select_sidebar_context)
+        self._select_sidebar_context(self.workspace_tabs.currentIndex())
         layout.addWidget(splitter)
         self.setCentralWidget(root)
+
+    def _toggle_sidebar_panel(self) -> None:
+        sizes = self.main_splitter.sizes()
+        if self._sidebar_collapsed:
+            width = max(270, min(380, getattr(self, "_sidebar_preferred_width", 350)))
+            self.main_splitter.setSizes([width, max(1, self.width() - width)])
+            self.sidebar_toggle_button.setText("Hide controls")
+            self._sidebar_collapsed = False
+        else:
+            if sizes and sizes[0] > 0:
+                self._sidebar_preferred_width = max(270, sizes[0])
+            self.main_splitter.setSizes([0, max(1, sum(sizes))])
+            self.sidebar_toggle_button.setText("Show controls")
+            self._sidebar_collapsed = True
+
+    def _toggle_assistant_panel(self, visible: bool) -> None:
+        """Collapse only the assistant pane; preserve its widgets and conversation."""
+        if not hasattr(self, "workspace_splitter"):
+            return
+        sizes = self.workspace_splitter.sizes()
+        if visible:
+            height = max(140, min(300, self.workspace_splitter.height() // 3))
+            self.workspace_splitter.setSizes(
+                [max(1, sum(sizes) - height), height]
+            )
+            self.assistant_toggle_button.setText("Hide assistant")
+            self._assistant_panel_collapsed = False
+        else:
+            if sizes and sizes[1] > 0:
+                self._assistant_splitter_sizes = sizes
+            self.workspace_splitter.setSizes([max(1, sum(sizes)), 0])
+            self.assistant_toggle_button.setText("Show assistant")
+            self._assistant_panel_collapsed = True
+
+    def _select_sidebar_context(self, workspace_index: int) -> None:
+        """Show only the control page related to the active scientific workspace."""
+        if not hasattr(self, "sidebar_tabs"):
+            return
+        if 0 <= workspace_index < self.sidebar_tabs.count():
+            self.sidebar_tabs.setCurrentIndex(workspace_index)
+
+    def _on_axis_sync_changed(self, synchronized: bool) -> None:
+        if self.navigation_state is None:
+            return
+        if synchronized:
+            self._independent_axis_mode = False
+            self._axis_windows = {
+                channel: self.navigation_state.visible_window
+                for channel in self.navigation_state.selected_channels
+            }
+        # Rebuild axes so a previous Matplotlib sharex group is actually removed
+        # when the user turns synchronization back off.
+        self._redraw_navigation_view()
+
+    def _set_scientific_selection(self, **changes) -> None:
+        """Update the shared original-coordinate selection and dependent previews."""
+        if self.scientific_selection.dataset_id is None:
+            return
+        previous = self.scientific_selection
+        self.scientific_selection = replace(self.scientific_selection, **changes)
+        self._update_selection_readout()
+        self._refresh_selection_artists()
+        if self.scientific_selection.active_channel_index is not None:
+            channel = self.scientific_selection.active_channel_index
+            self.waveform_channel_box.blockSignals(True)
+            channel_index = self.waveform_channel_box.findData(channel)
+            if channel_index >= 0:
+                self.waveform_channel_box.setCurrentIndex(channel_index)
+            self.waveform_channel_box.blockSignals(False)
+            channel_index = self.waveform_channel_filter.findData(channel)
+            if channel_index >= 0:
+                self.waveform_channel_filter.blockSignals(True)
+                self.waveform_channel_filter.setCurrentIndex(channel_index)
+                self.waveform_channel_filter.blockSignals(False)
+        if self.scientific_selection.selected_event_id is not None:
+            event_id = self.scientific_selection.selected_event_id
+            self.waveform_event_box.blockSignals(True)
+            event_index = self.waveform_event_box.findData(event_id)
+            if event_index >= 0:
+                self.waveform_event_box.setCurrentIndex(event_index)
+            else:
+                self.waveform_event_box.setEditText(event_id)
+            self.waveform_event_box.blockSignals(False)
+            if self._current_record is not None:
+                row = next(
+                    (index for index, item in enumerate(self._current_events)
+                     if str(item["event_id"]) == event_id),
+                    None,
+                )
+                if row is not None:
+                    self.event_table.selectRow(row)
+        elif previous.selected_event_id is not None:
+            self.event_table.clearSelection()
+        self._schedule_waveform_preview()
+        if (
+            previous.active_channel_index != self.scientific_selection.active_channel_index
+            or previous.analysis_interval != self.scientific_selection.analysis_interval
+            or previous.active_detection_id != self.scientific_selection.active_detection_id
+        ):
+            self._schedule_isi_preview()
+            self._schedule_mua_preview()
+        self._invalidate_prepared_for_selection_change(previous)
+
+    def _invalidate_prepared_for_selection_change(
+        self, previous: ScientificSelectionState
+    ) -> None:
+        """Invalidate only prepared requests whose bound signal selection changed."""
+        prepared = self._prepared_execution
+        candidates = (
+            (prepared,) if prepared is not None else self._prepared_mua_batch or ()
+        )
+        for request in candidates:
+            operation_id = request.operation_id
+            if operation_id in {NEGATIVE_DETECTOR_ID, SIGNED_PEAK_ID, CALC_MUA_ID}:
+                expected_interval = self._analysis_sample_window()
+                bound_interval = request.context.sample_interval
+                if (
+                    bound_interval is None
+                    or (bound_interval.start, bound_interval.stop)
+                    != (expected_interval.start, expected_interval.stop)
+                ):
+                    self._invalidate_prepared("selected sample interval changed")
+                    return
+            if operation_id in {NEGATIVE_DETECTOR_ID, SIGNED_PEAK_ID}:
+                channel = self.scientific_selection.active_channel_index
+                if channel is not None and request.context.selected_channels != (channel,):
+                    self._invalidate_prepared("selected channel changed")
+                    return
+            if (
+                operation_id == "neuroscope.spike.extract-waveforms"
+                and previous.active_channel_index != self.scientific_selection.active_channel_index
+            ):
+                self._invalidate_prepared("waveform source channel changed")
+                return
+            if (
+                operation_id == "neuroscope.spike.extract-waveforms"
+                and self.waveform_only_selected_event.isChecked()
+                and previous.selected_event_id != self.scientific_selection.selected_event_id
+            ):
+                self._invalidate_prepared("selected waveform event changed")
+                return
+
+    def _update_selection_readout(self) -> None:
+        state = self.scientific_selection
+        if state.dataset_id is None:
+            self.signal_selection_label.setText("No active selection")
+            return
+        parts = []
+        if state.active_channel_index is not None:
+            parts.append(f"Ch {state.active_channel_index}")
+        if state.cursor_sample_index is not None:
+            parts.append(f"sample {state.cursor_sample_index}")
+            rate = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"] if self.active_dataset else None
+            if rate is not None and rate.status is MetadataStatus.CONFIRMED and rate.value is not None:
+                parts.append(f"t={state.cursor_sample_index / float(rate.value):.6g} s")
+        if state.selected_event_id is not None:
+            parts.append(f"event {state.selected_event_id}")
+        if state.analysis_interval is not None:
+            interval = state.analysis_interval
+            parts.append(f"interval [{interval.start}, {interval.stop})")
+            if self.active_dataset is not None:
+                rate = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+                if rate.status is MetadataStatus.CONFIRMED and rate.value is not None:
+                    parts.append(f"duration={(interval.stop - interval.start) / float(rate.value):.6g} s")
+                else:
+                    parts.append(f"{interval.stop - interval.start} samples")
+        self.signal_selection_label.setText(" · ".join(parts) or "Dataset ready")
+
+    def _sample_from_plot_coordinate(self, coordinate: float) -> int:
+        if self.active_dataset is None:
+            raise ValueError("No dataset is active.")
+        if not math.isfinite(coordinate):
+            raise ValueError("Plot coordinate must be finite.")
+        metadata = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        scale = (
+            float(metadata.value)
+            if metadata.status is MetadataStatus.CONFIRMED and metadata.value is not None
+            else 1.0
+        )
+        # Nonnegative nearest-sample, half-up conversion; clamp to actual samples.
+        sample = math.floor(max(0.0, coordinate * scale) + 0.5)
+        return min(sample, self.active_dataset.exploration.summary.sample_count - 1)
+
+    def _channel_viewport(self, channel_index: int) -> SampleWindow:
+        if self.navigation_state is None:
+            raise ValueError("No dataset navigation is active.")
+        if self._independent_axis_mode and not self.sync_x_axes_check.isChecked():
+            return self._axis_windows.get(channel_index, self.navigation_state.visible_window)
+        return self.navigation_state.visible_window
+
+    def _analysis_sample_window(self) -> SampleWindow:
+        """Prefer an explicit interval, while keeping viewport analysis compatible."""
+        if self.scientific_selection.analysis_interval is not None:
+            return self.scientific_selection.analysis_interval
+        if self.navigation_state is None:
+            raise ValueError("No dataset navigation is active.")
+        return self.navigation_state.visible_window
+
+    def _cursor_selection(self, channel_index: int, sample_index: int) -> None:
+        selected_event = self.scientific_selection.selected_event_id
+        record = self._current_record
+        registration = self.active_registration
+        if self.snap_to_event_check.isChecked():
+            selected_event = None
+        if (
+            self.snap_to_event_check.isChecked()
+            and record is not None
+            and registration is not None
+            and record.status is ExecutionStatus.SUCCEEDED
+            and record.data_references
+            and record.data_references[0].dataset.dataset_id == registration.dataset.dataset_id
+        ):
+            viewport = self._channel_viewport(channel_index)
+            candidates = [
+                item for item in self._current_events
+                if item["channel_index"] == channel_index
+                and viewport.start <= item["original_sample_index"] < viewport.stop
+            ]
+            if candidates:
+                nearest = min(
+                    candidates,
+                    key=lambda item: (
+                        abs(int(item["original_sample_index"]) - sample_index),
+                        int(item["original_sample_index"]),
+                        str(item["event_id"]),
+                    ),
+                )
+                selected_event = str(nearest["event_id"])
+                sample_index = int(nearest["original_sample_index"])
+        self._set_scientific_selection(
+            active_channel_index=channel_index,
+            cursor_sample_index=sample_index,
+            selected_event_id=selected_event,
+        )
+
+    def _on_plot_button_press(self, event) -> None:
+        channel_index = self._plot_channel_by_axis.get(event.inaxes)
+        if channel_index is None or event.xdata is None or self.active_dataset is None:
+            return
+        if getattr(self.navigation_toolbar, "mode", ""):
+            return
+        if event.button not in (1, 1.0):
+            return
+        try:
+            sample = self._sample_from_plot_coordinate(float(event.xdata))
+        except (TypeError, ValueError):
+            return
+        self._set_active_channel(channel_index)
+        if self.interval_select_button.isChecked():
+            self._interval_drag_start = sample
+            self._update_interval_overlay(min(sample, sample + 1), max(sample + 1, sample + 2))
+            return
+        self._cursor_selection(channel_index, sample)
+
+    def _on_plot_button_release(self, event) -> None:
+        if self._interval_drag_start is None:
+            return
+        channel_index = self._plot_channel_by_axis.get(event.inaxes)
+        if channel_index is None or event.xdata is None:
+            self._interval_drag_start = None
+            self._refresh_selection_artists()
+            return
+        try:
+            end_sample = self._sample_from_plot_coordinate(float(event.xdata))
+        except (TypeError, ValueError):
+            self._interval_drag_start = None
+            self._refresh_selection_artists()
+            return
+        start_sample = min(self._interval_drag_start, end_sample)
+        stop_sample = max(self._interval_drag_start, end_sample) + 1
+        self._interval_drag_start = None
+        if self.active_registration is None:
+            return
+        stop_sample = min(stop_sample, self.active_registration.sample_count)
+        self.interval_select_button.setChecked(False)
+        self._set_scientific_selection(
+            active_channel_index=channel_index,
+            analysis_interval=SampleWindow(start_sample, stop_sample),
+        )
+        self._schedule_isi_preview()
+        self._schedule_mua_preview()
+
+    def _set_active_channel(self, channel_index: int) -> None:
+        if self.channel_box.currentData() != channel_index:
+            self.channel_box.blockSignals(True)
+            index = self.channel_box.findData(channel_index)
+            if index >= 0:
+                self.channel_box.setCurrentIndex(index)
+            self.channel_box.blockSignals(False)
+        if self.scientific_selection.dataset_id is not None:
+            self._set_scientific_selection(active_channel_index=channel_index)
+        else:
+            self.channel_box.setCurrentIndex(self.channel_box.findData(channel_index))
+
+    def _on_interval_mode_changed(self, selecting: bool) -> None:
+        self._interval_drag_start = None
+        self.interval_select_button.setText("Drag interval…" if selecting else "Select interval")
+        self.canvas.setCursor(Qt.CrossCursor if selecting else Qt.ArrowCursor)
+
+    def _update_interval_overlay(self, start: int, stop: int) -> None:
+        for patch in getattr(self, "_interval_patches", {}).values():
+            try:
+                patch.remove()
+            except ValueError:
+                pass
+        self._interval_patches = {}
+        if self.active_dataset is None:
+            return
+        metadata = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        rate = float(metadata.value) if metadata.status is MetadataStatus.CONFIRMED and metadata.value else None
+        left = start / rate if rate else start
+        right = stop / rate if rate else stop
+        for axis in self._plot_channel_by_axis:
+            self._interval_patches[axis] = axis.axvspan(
+                left, right, color="tab:blue", alpha=0.16, zorder=1
+            )
+        self.canvas.draw_idle()
+
+    def _refresh_selection_artists(self) -> None:
+        if not hasattr(self, "canvas"):
+            return
+        state = self.scientific_selection
+        if state.analysis_interval is None:
+            for patch in getattr(self, "_interval_patches", {}).values():
+                try:
+                    patch.remove()
+                except ValueError:
+                    pass
+            self._interval_patches = {}
+        else:
+            interval = state.analysis_interval
+            self._update_interval_overlay(interval.start, interval.stop)
+        if self.active_dataset is None or state.cursor_sample_index is None:
+            return
+        rate = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        scale = float(rate.value) if rate.status is MetadataStatus.CONFIRMED and rate.value else None
+        x_position = state.cursor_sample_index / scale if scale else state.cursor_sample_index
+        for axis, channel in self._plot_channel_by_axis.items():
+            line = self._cursor_lines.get(axis)
+            if line is not None:
+                line.set_xdata([x_position, x_position])
+                line.set_visible(channel == state.active_channel_index)
+        self._refresh_selected_event_artist()
+        self.canvas.draw_idle()
+
+    def _refresh_selected_event_artist(self) -> None:
+        for artist in getattr(self, "_selected_event_artists", {}).values():
+            artist.remove()
+        self._selected_event_artists = {}
+        state = self.scientific_selection
+        if state.selected_event_id is None:
+            return
+        event = next(
+            (item for item in self._current_events if item["event_id"] == state.selected_event_id),
+            None,
+        )
+        if event is None or self.active_dataset is None:
+            return
+        rate = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        scale = float(rate.value) if rate.status is MetadataStatus.CONFIRMED and rate.value else None
+        x_value = event["original_sample_index"] / scale if scale else event["original_sample_index"]
+        for axis, channel in self._plot_channel_by_axis.items():
+            if channel == event["channel_index"]:
+                self._selected_event_artists[axis] = axis.scatter(
+                    [x_value], [event["amplitude"]], s=90, marker="o",
+                    facecolors="none", edgecolors="tab:orange", linewidths=1.5, zorder=7,
+                )
+
+    def _clear_analysis_interval(self) -> None:
+        if self.scientific_selection.dataset_id is not None:
+            self._set_scientific_selection(analysis_interval=None)
+            self._schedule_isi_preview()
+            self._schedule_mua_preview()
+
+    def _toggle_waveform_inspector(self, visible: bool) -> None:
+        self.waveform_inspector_panel.setVisible(visible)
+        if visible:
+            self._schedule_waveform_preview()
+
+    def _on_cursor_mode_changed(self, _checked: bool) -> None:
+        self._schedule_waveform_preview()
+
+    def _schedule_waveform_preview(self) -> None:
+        if not hasattr(self, "waveform_preview_status"):
+            return
+        self._view_generations["waveform_preview"] += 1
+        if not self.waveform_follow_selection_check.isChecked() and not self.waveform_inspector_panel.isVisible():
+            self._preview_pending["waveform_preview"] = False
+            self._waveform_preview_timer.stop()
+            self.waveform_preview_status.setText(
+                "Following is off; the last preview is retained until follow mode or the inspector is enabled."
+            )
+            return
+        if self._has_active_view_worker("waveform_preview"):
+            self._preview_pending["waveform_preview"] = True
+            self._waveform_preview_timer.stop()
+            self.waveform_preview_status.setText("Selection changed; refreshing after the current bounded read.")
+            return
+        self.waveform_preview_status.setText("Preview updating…")
+        if self.waveform_inspector_panel.isVisible():
+            self.waveform_inspector_status.setText("Preview updating…")
+        self._waveform_preview_timer.start()
+
+    def _start_waveform_preview(self) -> None:
+        if self._has_active_view_worker("waveform_preview"):
+            self._preview_pending["waveform_preview"] = True
+            return
+        self._preview_pending["waveform_preview"] = False
+        registration = self.active_registration
+        state = self.scientific_selection
+        if registration is None or state.dataset_id != registration.dataset.dataset_id:
+            return
+        if self._execution_in_flight:
+            return
+        channel = state.active_channel_index
+        if channel is None:
+            self.waveform_preview_status.setText("Select a channel in Signal Explorer.")
+            return
+        try:
+            pre_samples, post_samples = self._waveform_window_sample_counts()
+        except ValueError as exc:
+            self.waveform_preview_status.setText(str(exc))
+            return
+        record = self._current_record
+        if (
+            record is None or record.status is not ExecutionStatus.SUCCEEDED
+            or not record.data_references
+            or record.data_references[0].dataset.dataset_id != registration.dataset.dataset_id
+        ):
+            record = None
+        mode = self.waveform_preview_mode_box.currentData()
+        event_by_id = {
+            str(item["event_id"]): item for item in self._current_events
+        } if record is not None else {}
+        centers: tuple[tuple[int, str | None], ...]
+        if mode == "selected":
+            selected = event_by_id.get(state.selected_event_id or "")
+            centers = (
+                ((int(selected["original_sample_index"]), str(selected["event_id"])),)
+                if selected is not None and int(selected["channel_index"]) == channel
+                else ()
+            )
+        elif mode == "segment":
+            centers = (
+                ((state.cursor_sample_index, state.selected_event_id),)
+                if state.cursor_sample_index is not None else ()
+            )
+        else:
+            centers = tuple(
+                (int(item["original_sample_index"]), str(item["event_id"]))
+                for item in self._current_events
+                if record is not None and int(item["channel_index"]) == channel
+            )
+        interval = (
+            state.analysis_interval
+            if self.waveform_preview_scope_box.currentData() == "interval"
+            else None
+        )
+        if self.waveform_preview_scope_box.currentData() == "interval" and interval is None:
+            self.waveform_preview_status.setText("Select a temporal interval to restrict event previews.")
+            return
+        task = lambda: waveform_preview(
+            self.dataset_store,
+            registration,
+            channel_index=channel,
+            mode=str(mode),
+            centers=centers,
+            interval=interval,
+            pre_samples=pre_samples,
+            post_samples=post_samples,
+            max_display=self.waveform_max_display.value(),
+        )
+        self._start_view_worker("waveform_preview", task)
+
+    def _render_waveform_preview_result(self, result: dict[str, object]) -> None:
+        state = self.scientific_selection
+        dataset = self.active_dataset
+        if dataset is None or state.dataset_id is None:
+            return
+        rate_entry = dataset.exploration.summary.metadata["sampling_rate_hz"]
+        rate = (
+            float(rate_entry.value)
+            if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
+            else None
+        )
+        units = dataset.exploration.summary.metadata["units"]
+        units_label = (
+            str(units.value)
+            if units.value is not None and units.status is not MetadataStatus.UNKNOWN
+            else "units unknown"
+        )
+        targets = [(self.waveform_preview_figure, self.waveform_preview_canvas)]
+        if self.waveform_inspector_panel.isVisible():
+            targets.append((self.waveform_inspector_figure, self.waveform_inspector_canvas))
+        message = str(result.get("message", ""))
+        for figure, canvas in targets:
+            figure.clear()
+            axis = figure.add_subplot(111)
+            if message:
+                axis.text(0.5, 0.5, message, ha="center", va="center", wrap=True, transform=axis.transAxes)
+                axis.set_axis_off()
+            else:
+                offsets = np.asarray(result["offsets_samples"])
+                x_values = offsets / rate if rate is not None else offsets
+                for trace in result["traces"]:
+                    axis.plot(x_values, trace, color="0.35", alpha=0.35, linewidth=0.7)
+                mean = result.get("mean")
+                deviation = result.get("standard_deviation")
+                if mean is not None:
+                    axis.plot(x_values, mean, color="tab:blue", linewidth=1.5, label="Mean preview")
+                    if deviation is not None:
+                        axis.fill_between(
+                            x_values, mean - deviation, mean + deviation,
+                            color="tab:blue", alpha=0.18, label="Population SD",
+                        )
+                axis.axvline(0, color="tab:orange", linestyle="--", linewidth=0.9)
+                axis.set_xlabel("Time relative to event (s)" if rate is not None else "Sample offset from event")
+                axis.set_ylabel(f"Amplitude ({units_label})")
+                channel = result.get("channel_index", state.active_channel_index)
+                axis.set_title(f"Channel {channel} · interactive preview")
+                legend_handles, _legend_labels = axis.get_legend_handles_labels()
+                if legend_handles:
+                    axis.legend(loc="best")
+            canvas.draw_idle()
+        if message:
+            self.waveform_preview_status.setText(message)
+        else:
+            self.waveform_preview_status.setText(
+                f"Preview only · {result.get('included_count', 1)} complete waveform(s), "
+                f"{result.get('excluded_count', 0)} boundary exclusion(s); "
+                f"showing {result.get('displayed_count', 1)} trace(s). No artifact saved."
+            )
+        self.waveform_inspector_status.setText(self.waveform_preview_status.text())
+
+    def _ensure_quick_session(self) -> None:
+        """Create session-scoped project storage without weakening normal provenance."""
+        if self.store is not None:
+            return
+        root = Path(tempfile.gettempdir()) / (
+            f"neuroscope-quick-session-{uuid4().hex}"
+        )
+        try:
+            store = ProjectStore(root)
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        self._activate_project_store(store, quick_root=root)
+        self.project_path_label.setText("Quick session (not saved as a project)")
+        self.save_session_button.setEnabled(True)
+
+    def _activate_project_store(
+        self, store: ProjectStore, *, quick_root: Path | None = None
+    ) -> None:
+        self.store = store
+        self._quick_session_root = quick_root
+        self._quick_session_dirty = False
+        self._literature_store = store.literature
+        self.save_session_button.setEnabled(quick_root is not None)
+        self._assistant_generation += 1
+        self._assistant_tools = AssistantToolService(self._assistant_state)
+        self.operation_runner = OperationRunner(
+            self.operation_registry,
+            data_store=self.dataset_store,
+            artifact_store=store.artifacts,
+            isi_artifact_store=store.isi_artifacts,
+            mua_artifact_store=store.mua_artifacts,
+        )
+        self.pipeline_service = PipelineExecutionService(
+            self.operation_registry, self.operation_runner, self.dataset_store
+        )
+        self._pipeline_run_state = None
+        self._pipeline_prepared = None
+        self._refresh_literature_libraries()
+        self._refresh_mua_project_results()
+
+    def _discard_quick_session(self) -> None:
+        root = self._quick_session_root
+        self._quick_session_root = None
+        if root is not None:
+            expected_parent = Path(tempfile.gettempdir()).resolve()
+            resolved = root.resolve()
+            if (
+                resolved.parent == expected_parent
+                and resolved.name.startswith("neuroscope-quick-session-")
+            ):
+                shutil.rmtree(resolved, ignore_errors=True)
+        self._quick_session_dirty = False
+        self.save_session_button.setEnabled(False)
+
+    def _mark_quick_session_dirty(self) -> None:
+        if self._quick_session_root is not None:
+            self._quick_session_dirty = True
+
+    def _mark_quick_library_dirty(self) -> None:
+        if (
+            self._quick_session_root is not None
+            and self.store is not None
+            and self._literature_store is self.store.literature
+        ):
+            self._quick_session_dirty = True
+
+    def _confirm_quick_session_transition(self) -> bool:
+        """Ask before discarding unsaved scientific records or local documents."""
+        if self._quick_session_root is None:
+            return True
+        if self._quick_session_dirty:
+            answer = QMessageBox.question(
+                self,
+                "Unsaved quick session",
+                "This quick session contains unsaved analysis history, artifacts, or local library changes. "
+                "Save it as a project before continuing? Choose No to discard this temporary session.",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Cancel,
+            )
+            if answer == QMessageBox.Cancel:
+                return False
+            if answer == QMessageBox.Yes:
+                return self.save_quick_session_as_project()
+        self._discard_quick_session()
+        return True
+
+    def save_quick_session_as_project(self) -> bool:
+        """Copy the owned quick-session store into a new, researcher-selected project."""
+        source = self._quick_session_root
+        if source is None:
+            QMessageBox.information(self, "No quick session", "There is no quick session to save.")
+            return False
+        parent = QFileDialog.getExistingDirectory(
+            self, "Choose a parent folder for the saved project", ""
+        )
+        if not parent:
+            return False
+        name, accepted = QInputDialog.getText(
+            self, "Save session as project", "New project folder name:"
+        )
+        if not accepted:
+            return False
+        name = name.strip()
+        if not name or Path(name).name != name or name in {".", ".."}:
+            QMessageBox.warning(self, "Invalid project name", "Enter a simple folder name.")
+            return False
+        target = Path(parent) / name
+        if target.exists():
+            QMessageBox.warning(
+                self, "Project already exists",
+                "The selected path already exists. Choose a new name; no files were overwritten.",
+            )
+            return False
+        staging_parent: Path | None = None
+        try:
+            staging_parent = Path(
+                tempfile.mkdtemp(prefix="neuroscope-save-stage-", dir=parent)
+            )
+            staged = staging_parent / name
+            shutil.copytree(source, staged)
+            candidate = ProjectStore.open_existing(staged)
+            candidate.restore_execution_records(self.operation_registry)
+            candidate.discover_artifacts()
+            staged.rename(target)
+            candidate = ProjectStore.open_existing(target)
+        except (OSError, TypeError, ValueError) as exc:
+            if staging_parent is not None:
+                shutil.rmtree(staging_parent, ignore_errors=True)
+            QMessageBox.critical(self, "Session could not be saved", str(exc))
+            return False
+        if staging_parent is not None:
+            shutil.rmtree(staging_parent, ignore_errors=True)
+        self._discard_quick_session()
+        self._activate_project_store(candidate)
+        self.project_path_label.setText(str(target))
+        self.analysis_state_label.setText(
+            "Quick session saved as a project. Existing execution IDs and artifact references were preserved."
+        )
+        self._update_action_state()
+        return True
 
     def load_dataset(self):
         if any(
@@ -1404,15 +2333,25 @@ class MainWindow(QMainWindow):
 
     def _commit_dataset(self, prepared: PreparedDataset) -> None:
         """Apply a completely prepared dataset to the active view state."""
+        active_view = any(thread.isRunning() for thread, _worker in self._view_workers)
         if self._execution_in_flight or (
             self._worker_thread is not None and self._worker_thread.isRunning()
-        ):
+        ) or active_view:
             prepared.close()
             QMessageBox.warning(
                 self,
-                "Analysis running",
-                "Wait for the approved operation to finish before replacing the dataset.",
+                "Analysis or preview running",
+                "Wait for active analysis and data previews to finish before replacing the dataset.",
             )
+            return
+        self._waveform_preview_timer.stop()
+        self._mua_preview_timer.stop()
+        self._preview_pending = {"waveform_preview": False, "mua_preview": False}
+        try:
+            self._ensure_quick_session()
+        except OSError as exc:
+            prepared.close()
+            QMessageBox.critical(self, "Quick session unavailable", str(exc))
             return
         previous = self.active_dataset
         previous_registration = self.active_registration
@@ -1442,6 +2381,10 @@ class MainWindow(QMainWindow):
         self._render_cache.clear()
         self._render_cache_key = None
         self._rendered_visible_window = None
+        self._axis_windows.clear()
+        self._independently_zoomed_channels.clear()
+        self._independent_axis_mode = False
+        self._render_windows.clear()
         channel_items = (
             [("Signal 1", 0)]
             if summary.channel_axis is None
@@ -1461,7 +2404,30 @@ class MainWindow(QMainWindow):
             else:
                 previous.close()
         self.navigation_state = navigation_state
+        self.scientific_selection = ScientificSelectionState(
+            dataset_id=registration.dataset.dataset_id,
+            channel_count=summary.channel_count,
+            sample_count=summary.sample_count,
+            active_detection_id=(
+                str(self._current_record.execution_id)
+                if self._current_record is not None
+                and self._current_record.data_references
+                and self._current_record.data_references[0].dataset.dataset_id == registration.dataset.dataset_id
+                else None
+            ),
+            active_channel_index=0,
+            selected_channel_indices=tuple(range(summary.channel_count)),
+            viewport=SampleWindow(0, summary.sample_count),
+        )
+        self._waveform_preview_data = None
+        self._mua_preview_data = None
+        self._view_generations["waveform_preview"] += 1
+        self._view_generations["mua_preview"] += 1
+        self._update_selection_readout()
         self.project_label.setText(prepared.path.name)
+        if self._quick_session_root is not None:
+            self.project_path_label.setText("Quick session (not saved as a project)")
+            self.save_session_button.setEnabled(True)
         self.profile_view.setPlainText(metadata_text)
         self.display_channel_list.blockSignals(True)
         self.display_channel_list.clear()
@@ -1536,6 +2502,7 @@ class MainWindow(QMainWindow):
             self.waveform_source_box,
             self.waveform_channel_filter,
             self.waveform_only_selected_event,
+            self.waveform_window_units,
             self.waveform_pre_samples,
             self.waveform_post_samples,
             self.isi_source_box,
@@ -1637,6 +2604,11 @@ class MainWindow(QMainWindow):
     def _on_analysis_channel_changed(self, _index: int) -> None:
         if self.active_dataset is not None:
             self._configuration_changed("analysis channel changed")
+            channel = self.channel_box.currentData()
+            if channel is not None and self.scientific_selection.dataset_id is not None:
+                self._set_scientific_selection(active_channel_index=int(channel))
+                self._schedule_isi_preview()
+                self._schedule_mua_preview()
 
     def _on_parameters_changed(self, _value: str) -> None:
         self._update_detector_controls()
@@ -1673,6 +2645,9 @@ class MainWindow(QMainWindow):
             if self.display_channel_list.item(index).checkState() == Qt.Checked
         )
         self.navigation_state.select_channels(selected)
+        if self.scientific_selection.dataset_id is not None:
+            self._set_scientific_selection(selected_channel_indices=selected)
+            self._schedule_mua_preview()
         self._redraw_navigation_view()
 
     def _set_all_display_channels(self, selected: bool) -> None:
@@ -1687,6 +2662,12 @@ class MainWindow(QMainWindow):
         if self.navigation_state is None:
             return
         self.navigation_state.reset()
+        self._axis_windows = {
+            channel: self.navigation_state.visible_window
+            for channel in self.navigation_state.selected_channels
+        }
+        self._independently_zoomed_channels.clear()
+        self._independent_axis_mode = False
         self._redraw_navigation_view()
 
     def _redraw_navigation_view(self) -> None:
@@ -1713,33 +2694,47 @@ class MainWindow(QMainWindow):
         ):
             self._configuration_changed("analysis interval changed")
         self._rendered_visible_window = window
-        left = window.start / confirmed_rate if confirmed_rate else window.start
-        right = window.stop / confirmed_rate if confirmed_rate else window.stop
         plot_width = self._available_plot_width()
-        cache_key = (
-            id(dataset),
-            window.start,
-            window.stop,
-            plot_width,
-            navigation.selected_channels,
-        )
-        if cache_key != self._render_cache_key:
-            self._render_cache.clear()
-            for channel_index in navigation.selected_channels:
+        for channel_index in navigation.selected_channels:
+            if self.sync_x_axes_check.isChecked():
+                channel_window = window
+            else:
+                channel_window = (
+                    self._axis_windows.get(channel_index, window)
+                    if self._independent_axis_mode
+                    else window
+                )
+                self._axis_windows[channel_index] = channel_window
+            if self._render_windows.get(channel_index) != (
+                channel_window.start, channel_window.stop, plot_width
+            ):
                 self._render_cache[channel_index] = render_exploration_signal(
                     dataset.exploration,
                     channel_index=channel_index,
-                    start_sample=window.start,
-                    stop_sample=window.stop,
+                    start_sample=channel_window.start,
+                    stop_sample=channel_window.stop,
                     pixel_width=plot_width,
                 )
-            self._render_cache_key = cache_key
+                self._render_windows[channel_index] = (
+                    channel_window.start, channel_window.stop, plot_width
+                )
+        self._render_cache_key = (
+            id(dataset),
+            tuple(
+                (channel, self._axis_windows[channel].start, self._axis_windows[channel].stop)
+                for channel in navigation.selected_channels
+            ),
+            plot_width,
+        )
 
         self._updating_plot = True
         self.figure.clear()
         self._plot_channel_by_axis = {}
         self._cursor_lines = {}
         self._event_scatters = {}
+        self._scatter_events = {}
+        self._selected_event_artists = {}
+        self._interval_patches = {}
         selected_channels = navigation.selected_channels
         if not selected_channels:
             axes = [self.figure.add_subplot(111)]
@@ -1751,6 +2746,8 @@ class MainWindow(QMainWindow):
                 va="center",
                 transform=axes[0].transAxes,
             )
+            left = window.start / confirmed_rate if confirmed_rate else window.start
+            right = window.stop / confirmed_rate if confirmed_rate else window.stop
             axes[0].set_xlim(left, right)
             axes[0].set_xlabel(x_label)
             axes[0].set_ylabel(y_label)
@@ -1762,23 +2759,29 @@ class MainWindow(QMainWindow):
                     count,
                     1,
                     row + 1,
-                    sharex=axes[0] if axes else None,
+                    sharex=axes[0] if axes and self.sync_x_axes_check.isChecked() else None,
                 )
                 rendered = self._render_cache[channel_index]
+                channel_window = self._axis_windows[channel_index]
                 x_values = (
                     rendered.sample_indices / confirmed_rate
                     if confirmed_rate is not None
                     else rendered.sample_indices
                 )
                 axis.plot(x_values, rendered.values, linewidth=0.65)
-                axis.set_ylabel(y_label)
                 self._set_channel_axis_title(axis, channel_index, rendered)
+                axis.set_ylabel(y_label if count == 1 else "")
+                left = channel_window.start / confirmed_rate if confirmed_rate else channel_window.start
+                right = channel_window.stop / confirmed_rate if confirmed_rate else channel_window.stop
                 axis.set_xlim(left, right)
+                axis.tick_params(axis="x", labelbottom=(row == count - 1), labelsize=8)
+                axis.tick_params(axis="y", labelsize=8)
                 self._plot_channel_by_axis[axis] = channel_index
                 self._cursor_lines[axis] = axis.axvline(
                     0,
                     color="tab:orange",
                     linewidth=0.8,
+                    linestyle="--",
                     alpha=0.8,
                     visible=False,
                 )
@@ -1790,8 +2793,14 @@ class MainWindow(QMainWindow):
             for axis in axes:
                 axis.callbacks.connect("xlim_changed", self._on_plot_limits_changed)
         self._updating_plot = False
+        if len(selected_channels) > 1:
+            self.figure.supylabel(y_label)
+        self.figure.set_size_inches(7, max(3.2, len(selected_channels) * 1.15), forward=True)
+        self.canvas.setMinimumHeight(max(280, len(selected_channels) * 135))
+        self.figure.subplots_adjust(left=0.10, right=0.99, top=0.98, bottom=0.08, hspace=0.18)
         self.navigation_toolbar.update()
         self._refresh_detection_artists()
+        self._refresh_selection_artists()
         self.canvas.draw_idle()
         self._sync_mua_from_navigation()
 
@@ -1837,6 +2846,19 @@ class MainWindow(QMainWindow):
         if channel_index is None or event.xdata is None or self.active_dataset is None:
             self._hide_cursor_readout()
             return
+        if self._interval_drag_start is not None:
+            try:
+                sample = self._sample_from_plot_coordinate(float(event.xdata))
+                start = min(self._interval_drag_start, sample)
+                stop = max(self._interval_drag_start, sample) + 1
+                if self.active_registration is not None:
+                    stop = min(stop, self.active_registration.sample_count)
+                self._update_interval_overlay(start, stop)
+            except (TypeError, ValueError):
+                pass
+            return
+        if getattr(self.navigation_toolbar, "mode", ""):
+            return
         try:
             readout = read_original_sample(
                 self.active_dataset.exploration,
@@ -1855,9 +2877,12 @@ class MainWindow(QMainWindow):
             if readout.time_seconds is not None
             else readout.sample_index
         )
-        for line in self._cursor_lines.values():
+        self._cursor_selection(channel_index, readout.sample_index)
+        line = self._cursor_lines.get(event.inaxes)
+        if line is not None:
             line.set_xdata([x_position, x_position])
             line.set_visible(True)
+        self._refresh_selected_event_artist()
 
         message = (
             f"Channel {readout.channel_index} | sample {readout.sample_index} | "
@@ -1872,14 +2897,10 @@ class MainWindow(QMainWindow):
         self.canvas.draw_idle()
 
     def _hide_cursor_readout(self) -> None:
-        changed = False
-        for line in self._cursor_lines.values():
-            if line.get_visible():
-                line.set_visible(False)
-                changed = True
         self.statusBar().clearMessage()
-        if changed:
-            self.canvas.draw_idle()
+        for line in self._cursor_lines.values():
+            line.set_visible(False)
+        self.canvas.draw_idle()
 
     def _on_plot_limits_changed(self, axis) -> None:
         if self._updating_plot or self.navigation_state is None:
@@ -1898,14 +2919,28 @@ class MainWindow(QMainWindow):
         except ValueError:
             return
         window = self.navigation_state.visible_window
-        left = window.start / sampling_rate if sampling_rate else window.start
-        right = window.stop / sampling_rate if sampling_rate else window.stop
-        self._updating_plot = True
-        for current_axis in self.figure.axes:
-            current_axis.set_xlim(left, right)
-        self._updating_plot = False
-        if not self._inspecting_event and self._prepared_execution is not None:
-            self._configuration_changed("analysis interval changed")
+        channel_index = self._plot_channel_by_axis.get(axis)
+        if channel_index is not None:
+            if not self.sync_x_axes_check.isChecked():
+                self._independent_axis_mode = True
+                self._axis_windows[channel_index] = window
+                self._independently_zoomed_channels.add(channel_index)
+            else:
+                self._independent_axis_mode = False
+            if self.scientific_selection.dataset_id is not None:
+                self._set_scientific_selection(
+                    active_channel_index=channel_index,
+                    viewport=window,
+                )
+        if self.sync_x_axes_check.isChecked():
+            for channel in self.navigation_state.selected_channels:
+                self._axis_windows[channel] = window
+            left = window.start / sampling_rate if sampling_rate else window.start
+            right = window.stop / sampling_rate if sampling_rate else window.stop
+            self._updating_plot = True
+            for current_axis in self.figure.axes:
+                current_axis.set_xlim(left, right)
+            self._updating_plot = False
         self._update_rendered_lines()
 
     def _update_rendered_lines(self) -> None:
@@ -1914,18 +2949,17 @@ class MainWindow(QMainWindow):
         navigation = self.navigation_state
         if dataset is None or navigation is None or not self._plot_channel_by_axis:
             return
-        window = navigation.visible_window
         plot_width = self._available_plot_width()
-        cache_key = (
-            id(dataset),
-            window.start,
-            window.stop,
-            plot_width,
-            navigation.selected_channels,
-        )
-        if cache_key != self._render_cache_key:
-            self._render_cache.clear()
-            for channel_index in navigation.selected_channels:
+        for channel_index in navigation.selected_channels:
+            window = (
+                navigation.visible_window
+                if self.sync_x_axes_check.isChecked()
+                or not self._independent_axis_mode
+                else self._axis_windows.get(channel_index, navigation.visible_window)
+            )
+            if self._render_windows.get(channel_index) != (
+                window.start, window.stop, plot_width
+            ):
                 self._render_cache[channel_index] = render_exploration_signal(
                     dataset.exploration,
                     channel_index=channel_index,
@@ -1933,7 +2967,19 @@ class MainWindow(QMainWindow):
                     stop_sample=window.stop,
                     pixel_width=plot_width,
                 )
-            self._render_cache_key = cache_key
+                self._render_windows[channel_index] = (
+                    window.start, window.stop, plot_width
+                )
+            if not self.sync_x_axes_check.isChecked():
+                self._axis_windows[channel_index] = window
+        self._render_cache_key = (
+            id(dataset),
+            tuple(
+                (channel, self._axis_windows[channel].start, self._axis_windows[channel].stop)
+                for channel in navigation.selected_channels
+            ),
+            plot_width,
+        )
 
         rate = dataset.exploration.summary.metadata["sampling_rate_hz"]
         confirmed_rate = (
@@ -1941,10 +2987,9 @@ class MainWindow(QMainWindow):
             if rate.status.value == "confirmed" and rate.value is not None
             else None
         )
-        left = window.start / confirmed_rate if confirmed_rate else window.start
-        right = window.stop / confirmed_rate if confirmed_rate else window.stop
         self._updating_plot = True
         for axis, channel_index in self._plot_channel_by_axis.items():
+            window = self._axis_windows.get(channel_index, navigation.visible_window)
             rendered = self._render_cache[channel_index]
             x_values = (
                 rendered.sample_indices / confirmed_rate
@@ -1953,6 +2998,8 @@ class MainWindow(QMainWindow):
             )
             axis.lines[0].set_data(x_values, rendered.values)
             self._set_channel_axis_title(axis, channel_index, rendered)
+            left = window.start / confirmed_rate if confirmed_rate else window.start
+            right = window.stop / confirmed_rate if confirmed_rate else window.stop
             axis.set_xlim(left, right)
         self._updating_plot = False
         self._refresh_detection_artists()
@@ -1960,10 +3007,10 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _set_channel_axis_title(axis, channel_index: int, rendered: RenderedSignal) -> None:
-        title = f"Channel {channel_index} (original index)"
+        title = f"Ch {channel_index}"
         if rendered.reduced:
-            title += " — min/max envelope (display only)"
-        axis.set_title(title)
+            title += " · min/max envelope (display only)"
+        axis.set_title(title, loc="left", fontsize=8, pad=1)
 
     def _pipeline_from_editor(self) -> PipelineDefinition:
         if not self.pipeline_json_editor.toPlainText().strip():
@@ -2283,7 +3330,7 @@ class MainWindow(QMainWindow):
 
     def _open_saved_pipeline(self) -> None:
         if self.store is None:
-            QMessageBox.warning(self, "No project", "Select or open a project first.")
+            QMessageBox.warning(self, "No session storage", "Load a dataset to start a quick session, or open a project.")
             return
         entries = self.store.list_pipelines()
         available = [item["pipeline"] for item in entries if item.get("status") == "available"]
@@ -2352,7 +3399,7 @@ class MainWindow(QMainWindow):
 
     def _save_pipeline_ui(self) -> None:
         if self.store is None:
-            QMessageBox.warning(self, "No project", "Select or open a project before saving a pipeline.")
+            QMessageBox.warning(self, "No session storage", "Load a dataset to start a quick session, or open a project before saving a pipeline.")
             return
         try:
             pipeline = self._pipeline_from_editor()
@@ -2371,6 +3418,7 @@ class MainWindow(QMainWindow):
                     nodes=pipeline.nodes,
                 )
             self.store.save_pipeline(saved)
+            self._mark_quick_session_dirty()
             self.pipeline_json_editor.setPlainText(saved.model_dump_json(indent=2))
             self.pipeline_status.setPlainText(
                 f"Saved pipeline revision {saved.revision}. Previous revisions remain unchanged."
@@ -2388,7 +3436,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Prepared node pending", "Approve or dismiss the reviewed node before starting another run.")
             return
         if self.store is None:
-            QMessageBox.warning(self, "No project", "Select or open a project before starting a pipeline.")
+            QMessageBox.warning(self, "No session storage", "Load a dataset to start a quick session, or open a project before starting a pipeline.")
             return
         try:
             pipeline = self._pipeline_from_editor()
@@ -2410,6 +3458,7 @@ class MainWindow(QMainWindow):
                 available_artifact_references=self._pipeline_available_artifacts(),
             )
             self.store.save_pipeline_run(state)
+            self._mark_quick_session_dirty()
             self._pipeline_run_state = state
             self._pipeline_prepared = None
             self.pipeline_status.setPlainText(
@@ -2471,6 +3520,7 @@ class MainWindow(QMainWindow):
             state_payload.update(node_status=statuses, updated_at_utc=datetime.now(timezone.utc))
             self._pipeline_run_state = PipelineRunState.model_validate(state_payload)
             self.store.save_pipeline_run(self._pipeline_run_state)
+            self._mark_quick_session_dirty()
             self._pipeline_prepared = (pipeline, next_node, plan, prepared)
             self.pipeline_status.setPlainText(
                 f"Prepared node {next_node}: {plan.operation_id} v{plan.operation_version}\n"
@@ -2497,6 +3547,7 @@ class MainWindow(QMainWindow):
         self._pipeline_run_state = PipelineRunState.model_validate(payload)
         if self.store is not None:
             self.store.save_pipeline_run(self._pipeline_run_state)
+            self._mark_quick_session_dirty()
         self._pipeline_prepared = None
         self.pipeline_status.append("Prepared node dismissed. No approval or execution was recorded.")
 
@@ -2519,6 +3570,7 @@ class MainWindow(QMainWindow):
                 payload.update(node_status=statuses, updated_at_utc=datetime.now(timezone.utc))
                 self._pipeline_run_state = PipelineRunState.model_validate(payload)
                 self.store.save_pipeline_run(self._pipeline_run_state)
+                self._mark_quick_session_dirty()
                 self._pipeline_prepared = None
                 raise ValueError("Pipeline definition changed after review; validate and prepare the changed definition again.")
         except (TypeError, ValueError) as exc:
@@ -2566,6 +3618,7 @@ class MainWindow(QMainWindow):
         if error is not None:
             self.pipeline_status.append(f"Pipeline node execution failed before a record was returned: {error}")
             return
+        self._mark_quick_session_dirty()
         self._pipeline_run_state = state
         if isinstance(record, ExecutionRecord):
             self._execution_records.append(record)
@@ -2625,7 +3678,8 @@ class MainWindow(QMainWindow):
                         "The selected project path already exists. Select it as an existing project or choose another name.",
                     )
                     return
-                project_path.mkdir(parents=False, exist_ok=False)
+                if not self._confirm_quick_session_transition():
+                    return
             else:
                 selected = QFileDialog.getExistingDirectory(
                     self, "Select existing project folder", ""
@@ -2636,23 +3690,7 @@ class MainWindow(QMainWindow):
                 return
             project_path = Path(project_path)
             candidate_store = ProjectStore(project_path)
-            self.store = candidate_store
-            self._literature_store = candidate_store.literature
-            self._refresh_literature_libraries()
-            self._assistant_generation += 1
-            self._assistant_tools = AssistantToolService(self._assistant_state)
-            self.operation_runner = OperationRunner(
-                self.operation_registry,
-                data_store=self.dataset_store,
-                artifact_store=self.store.artifacts,
-                isi_artifact_store=self.store.isi_artifacts,
-                mua_artifact_store=self.store.mua_artifacts,
-            )
-            self.pipeline_service = PipelineExecutionService(
-                self.operation_registry, self.operation_runner, self.dataset_store
-            )
-            self._pipeline_run_state = None
-            self._pipeline_prepared = None
+            self._activate_project_store(candidate_store)
             if self.active_dataset is not None:
                 self.store.save_profile(self.active_dataset.profile)
             self._refresh_mua_project_results()
@@ -2695,6 +3733,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Project could not be opened", str(exc))
             return
 
+        if not self._confirm_quick_session_transition():
+            return
+
         # Only after the full preflight succeeds do we replace the active project.
         if self.active_registration is not None:
             try:
@@ -2712,23 +3753,8 @@ class MainWindow(QMainWindow):
         self._assistant_generation += 1
         self._invalidate_prepared("project changed; prepare again")
         self.clear_assistant_conversation()
-        self.store = candidate
-        self._literature_store = candidate.literature
+        self._activate_project_store(candidate)
         self._assistant_external_document_allowlist = ()
-        self._refresh_literature_libraries()
-        self.operation_runner = OperationRunner(
-            self.operation_registry,
-            data_store=self.dataset_store,
-            artifact_store=candidate.artifacts,
-            isi_artifact_store=candidate.isi_artifacts,
-            mua_artifact_store=candidate.mua_artifacts,
-        )
-        self.pipeline_service = PipelineExecutionService(
-            self.operation_registry, self.operation_runner, self.dataset_store
-        )
-        self._pipeline_run_state = None
-        self._pipeline_prepared = None
-        self._assistant_tools = AssistantToolService(self._assistant_state)
         self._execution_records = records
         self._detector_records = {
             record.execution_id: record
@@ -2865,7 +3891,7 @@ class MainWindow(QMainWindow):
         self.operation_review.setPlainText("\n".join(lines))
 
     def prepare_spike_detection(self) -> None:
-        """Validate and prepare the exact visible-channel detector request."""
+        """Prepare a detector request for the selected channel and sample interval."""
         dataset = self.active_dataset
         registration = self.active_registration
         navigation = self.navigation_state
@@ -2875,7 +3901,7 @@ class MainWindow(QMainWindow):
         if channel is None:
             QMessageBox.warning(self, "Analysis not prepared", "Select one analysis channel.")
             return
-        interval = navigation.visible_window
+        interval = self._analysis_sample_window()
         sample_interval = SampleInterval(start=interval.start, stop=interval.stop)
         reference = registration.reference((int(channel),), sample_interval)
         detector_id = self.detector_box.currentData()
@@ -3023,7 +4049,7 @@ class MainWindow(QMainWindow):
 
     def prepare_waveform_extraction(self) -> None:
         if self.store is None or self.active_registration is None:
-            QMessageBox.information(self, "Project required", "Select a project before preparing waveform extraction.")
+            QMessageBox.information(self, "Dataset required", "Load a dataset before preparing waveform extraction.")
             return
         detector_id = self.waveform_source_box.currentData()
         detector_record = self._detector_records.get(detector_id)
@@ -3048,8 +4074,7 @@ class MainWindow(QMainWindow):
             if not selected_events:
                 raise ValueError("the selected channel/event filters contain no detected events.")
             detections = detections.model_copy(update={"events": selected_events})
-            pre_samples = self._integer_parameter("pre-event samples", self.waveform_pre_samples.text())
-            post_samples = self._integer_parameter("post-event samples", self.waveform_post_samples.text())
+            pre_samples, post_samples = self._waveform_window_sample_counts()
             source_reference = detector_record.data_references[0]
             channels = source_reference.channels
             full_reference = self.active_registration.reference(
@@ -3088,7 +4113,8 @@ class MainWindow(QMainWindow):
                 f"Detector execution: {detector_record.execution_id} ({detector_record.operation_id} v{detector_record.operation_version})",
                 f"Detection reference: {detections.detection_reference}",
                 f"Channels: {detections.source_data_reference.channels}; events selected: {len(selected_events)}",
-                f"Pre/post samples: {pre_samples}/{post_samples}; waveform length: {parameters.waveform_length}",
+                f"Pre/post samples used: {pre_samples}/{post_samples}; waveform length: {parameters.waveform_length}",
+                f"Window entry units: {self.waveform_window_units.currentData()}; millisecond values use nearest-sample, half-up rounding when sampling rate is confirmed.",
                 "Boundary policy: exclude complete snippets outside the recording; no truncation or padding.",
                 f"Sampling rate: {detections.sampling_rate_hz!r} [{detections.sampling_rate_status.value}]",
                 f"Amplitude units: {detections.amplitude_units!r} [{detections.amplitude_units_status.value}]",
@@ -3099,26 +4125,88 @@ class MainWindow(QMainWindow):
         )
 
     def _on_waveform_parameter_changed(self, _value: str) -> None:
-        pre_text = self.waveform_pre_samples.text().strip()
-        post_text = self.waveform_post_samples.text().strip()
         try:
-            length = self._integer_parameter("pre-event samples", pre_text) + self._integer_parameter(
-                "post-event samples", post_text
-            ) + 1
+            pre, post = self._waveform_window_sample_counts()
+            length = pre + post + 1
             self.waveform_length_label.setText(f"Waveform length: {length} samples")
         except ValueError:
-            self.waveform_length_label.setText("Waveform length: — (enter non-negative integer windows)")
+            self.waveform_length_label.setText("Waveform length: — (check values and confirmed-rate availability)")
         self._invalidate_prepared("waveform parameters changed")
         if self._current_waveform_record is not None:
             self.waveform_display_label.setText("Stale waveform result — prior extraction retained.")
+        self._schedule_waveform_preview()
+
+    def _waveform_window_sample_counts(self) -> tuple[int, int]:
+        if self.waveform_window_units.currentData() == "samples":
+            return (
+                self._integer_parameter("pre-event samples", self.waveform_pre_samples.text()),
+                self._integer_parameter("post-event samples", self.waveform_post_samples.text()),
+            )
+        if self.active_dataset is None:
+            raise ValueError("millisecond windows require a loaded dataset.")
+        entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        if entry.status is not MetadataStatus.CONFIRMED or entry.value is None:
+            raise ValueError(
+                "millisecond windows require a confirmed sampling rate; select samples instead."
+            )
+        rate = float(entry.value)
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("the confirmed sampling rate must be finite and positive.")
+
+        def convert(label: str, text: str) -> int:
+            milliseconds = self._float_parameter(label, text)
+            if milliseconds < 0:
+                raise ValueError(f"{label} must be non-negative.")
+            # Explicit nonnegative half-up conversion: floor(x + 0.5).
+            return math.floor(milliseconds * rate / 1000.0 + 0.5)
+
+        return (
+            convert("pre-event milliseconds", self.waveform_pre_samples.text()),
+            convert("post-event milliseconds", self.waveform_post_samples.text()),
+        )
 
     def _on_waveform_selection_changed(self, _value) -> None:
         self._invalidate_prepared("waveform source or event selection changed")
         if self._current_waveform_record is not None:
             self.waveform_display_label.setText("Stale waveform result — selection changed.")
+        if self.waveform_follow_selection_check.isChecked():
+            self._schedule_waveform_preview()
+        elif self._waveform_artifact_view is not None:
+            self._render_waveform_view()
+
+    def _on_waveform_preview_configuration_changed(self, _value=None) -> None:
+        """Preview controls never change a prepared waveform extraction."""
+        self._schedule_waveform_preview()
 
     def _on_waveform_source_changed(self, _index: int) -> None:
         current_id = self.waveform_source_box.currentData()
+        record = self._detector_records.get(current_id)
+        active_dataset_id = (
+            self.active_registration.dataset.dataset_id
+            if self.active_registration is not None else None
+        )
+        if record is not None and record.status is ExecutionStatus.SUCCEEDED:
+            record_dataset_id = (
+                record.data_references[0].dataset.dataset_id
+                if record.data_references else None
+            )
+            if record_dataset_id == active_dataset_id:
+                if self._current_record is not record:
+                    self._current_record = record
+                    self._current_events = self._events_from_record(record)
+                    self._result_stale = False
+                    self._populate_event_table()
+                    self._refresh_detection_artists()
+                if self.scientific_selection.dataset_id is not None:
+                    self._set_scientific_selection(
+                        active_detection_id=str(record.execution_id),
+                        selected_event_id=None,
+                    )
+            elif self.scientific_selection.dataset_id is not None:
+                self._set_scientific_selection(
+                    active_detection_id=None,
+                    selected_event_id=None,
+                )
         self.waveform_channel_filter.blockSignals(True)
         self.waveform_channel_filter.clear()
         self.waveform_channel_filter.addItem("All detected channels", None)
@@ -3131,17 +4219,125 @@ class MainWindow(QMainWindow):
             except ValueError:
                 pass
         self.waveform_channel_filter.blockSignals(False)
+        if self.scientific_selection.dataset_id is not None:
+            self._schedule_isi_preview()
         self._on_waveform_selection_changed(None)
 
     def _on_isi_source_changed(self, _index: int) -> None:
         self._invalidate_prepared("ISI detector execution changed")
         if self._current_isi_record is not None:
             self.isi_display_label.setText("Stale ISI result — detector selection changed.")
+        self._schedule_isi_preview()
 
     def _on_isi_parameters_changed(self, _value) -> None:
         self._invalidate_prepared("ISI parameters changed")
         if self._current_isi_record is not None:
             self.isi_display_label.setText("Stale ISI result — parameters changed.")
+        self._schedule_isi_preview()
+
+    def _on_isi_preview_configuration_changed(self, _value=None) -> None:
+        """Workspace navigation and preview scope do not alter saved ISI inputs."""
+        self.isi_scope_box.setEnabled(self.isi_follow_selection_check.isChecked())
+        self._schedule_isi_preview()
+
+    def _on_isi_histogram_bins_changed(self, _value=None) -> None:
+        self._reload_isi_view()
+        self._schedule_isi_preview()
+
+    def _on_isi_preview_toggled(self, enabled: bool) -> None:
+        if enabled:
+            self._render_isi_preview()
+        else:
+            self._render_isi_view()
+
+    def _active_detection_record(self) -> ExecutionRecord | None:
+        if self.active_registration is None:
+            return None
+        record = self._detector_records.get(self.isi_source_box.currentData())
+        if record is None or record.status is not ExecutionStatus.SUCCEEDED:
+            return None
+        if not record.data_references:
+            return None
+        if record.data_references[0].dataset.dataset_id != self.active_registration.dataset.dataset_id:
+            return None
+        return record
+
+    def _schedule_isi_preview(self) -> None:
+        if not hasattr(self, "isi_preview_check") or not self.isi_preview_check.isChecked():
+            return
+        self._render_isi_preview()
+
+    def _render_isi_preview(self) -> None:
+        self.isi_preview_figure.clear()
+        axis = self.isi_preview_figure.add_subplot(111)
+        record = self._active_detection_record()
+        if record is None:
+            axis.text(0.5, 0.5, "Select a current detection result to preview ISIs.",
+                      ha="center", va="center", transform=axis.transAxes)
+            self.isi_preview_status.setText("No current detection result.")
+            self.isi_preview_canvas.draw_idle()
+            return
+        events = self._events_from_record(record)
+        follow = self.isi_follow_selection_check.isChecked()
+        available_channels = tuple(sorted({int(item["channel_index"]) for item in events}))
+        if follow:
+            active_channel = self.scientific_selection.active_channel_index
+            channels = (active_channel,) if active_channel is not None else ()
+        else:
+            channels = available_channels
+        if not channels:
+            axis.text(0.5, 0.5, "Select a channel in Signal Explorer.",
+                      ha="center", va="center", transform=axis.transAxes)
+            self.isi_preview_status.setText("No active channel.")
+            self.isi_preview_canvas.draw_idle()
+            return
+        interval = None
+        if follow and self.isi_scope_box.currentData() == "interval":
+            interval = self.scientific_selection.analysis_interval
+            if interval is None:
+                axis.text(0.5, 0.5, "Select a temporal interval in Signal Explorer.",
+                          ha="center", va="center", transform=axis.transAxes)
+                self.isi_preview_status.setText("Interval preview requires an explicit selection.")
+                self.isi_preview_canvas.draw_idle()
+                return
+        candidates = [
+            item for item in events
+            if int(item["channel_index"]) in channels
+            and (interval is None or interval.start <= int(item["original_sample_index"]) < interval.stop)
+        ]
+        mode = self.isi_polarity_box.currentData() or "separate"
+        groups: dict[tuple[int, str], np.ndarray] = {}
+        for channel in channels:
+            for polarity, deltas in isi_preview(
+                candidates,
+                channel_index=int(channel),
+                interval=interval,
+                polarity_mode=str(mode),
+            ):
+                groups[(int(channel), polarity)] = deltas
+        rate_entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        rate = float(rate_entry.value) if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value else None
+        interval_count = 0
+        for (channel, polarity), deltas in sorted(groups.items()):
+            interval_count += int(deltas.size)
+            values = deltas * (1000.0 / rate) if rate else deltas
+            if values.size:
+                axis.hist(values, bins=self.isi_histogram_bins.value(), alpha=0.4,
+                          label=f"Ch {channel} · {polarity}")
+        axis.set_xlabel("ISI (ms)" if rate else "ISI (samples; sampling rate not confirmed)")
+        axis.set_ylabel("Interval count")
+        axis.set_title("Interactive ISI preview · Channel(s) " + ", ".join(map(str, channels)))
+        if groups and interval_count:
+            axis.legend(loc="best")
+        scope = (
+            f"within [{interval.start}, {interval.stop})"
+            if interval is not None else "complete detector result"
+        )
+        self.isi_preview_status.setText(
+            f"Preview only · {len(candidates)} event(s), {interval_count} within-channel interval(s), "
+            f"{len(groups)} channel/polarity group(s); {scope}. Boundary-crossing pairs are excluded."
+        )
+        self.isi_preview_canvas.draw_idle()
 
     def _on_isi_threshold_toggled(self, state: int) -> None:
         enabled = bool(state)
@@ -3234,6 +4430,224 @@ class MainWindow(QMainWindow):
             self.mua_display_label.setText(
                 "Stale calcMUA result retained — selection or parameters changed."
             )
+        self._schedule_mua_preview()
+
+    def _on_mua_calculation_channels_changed(self, _item=None) -> None:
+        self._invalidate_prepared("calcMUA channel selection changed")
+        if self._mua_records:
+            self.mua_display_label.setText(
+                "Stale calcMUA result retained — calculation channels changed."
+            )
+        if not self.mua_follow_selection_check.isChecked():
+            self._schedule_mua_preview()
+
+    def _on_mua_preview_configuration_changed(self, _value=None) -> None:
+        """Selection-follow settings affect only the non-persistent preview."""
+        self._schedule_mua_preview()
+
+    def _on_mua_preview_toggled(self, enabled: bool) -> None:
+        if enabled:
+            self._schedule_mua_preview()
+        else:
+            self._view_generations["mua_preview"] += 1
+            self._preview_pending["mua_preview"] = False
+            self._mua_preview_timer.stop()
+            self._mua_preview_data = None
+            self.mua_preview_figure.clear()
+            self.mua_preview_figure.add_subplot(111).text(
+                0.5, 0.5, "Interactive preview is off.",
+                ha="center", va="center", transform=self.mua_preview_figure.axes[0].transAxes,
+            )
+            self.mua_preview_canvas.draw_idle()
+            self.mua_preview_status.setText("Interactive preview is off; saved results are unchanged.")
+
+    def _schedule_mua_preview(self) -> None:
+        if not hasattr(self, "mua_preview_check"):
+            return
+        self._view_generations["mua_preview"] += 1
+        if not self.mua_preview_check.isChecked():
+            self._preview_pending["mua_preview"] = False
+            self._mua_preview_timer.stop()
+            return
+        if self._has_active_view_worker("mua_preview"):
+            self._preview_pending["mua_preview"] = True
+            self._mua_preview_timer.stop()
+            self.mua_preview_status.setText("Selection changed; refreshing after the current bounded calculation.")
+            return
+        self.mua_preview_status.setText("Preview updating…")
+        self._mua_preview_timer.start()
+
+    def _start_mua_preview(self) -> None:
+        if self._has_active_view_worker("mua_preview"):
+            self._preview_pending["mua_preview"] = True
+            return
+        self._preview_pending["mua_preview"] = False
+        registration = self.active_registration
+        state = self.scientific_selection
+        interval = state.analysis_interval
+        if registration is None or state.dataset_id != registration.dataset.dataset_id:
+            self.mua_preview_status.setText("Load a dataset to preview calcMUA.")
+            return
+        if interval is None:
+            self.mua_preview_status.setText(
+                "Draw an explicit interval in Signal Explorer. Navigation alone does not start a preview."
+            )
+            self._render_mua_preview_result(())
+            return
+        metadata = self.active_dataset.exploration.summary.metadata
+        rate = metadata["sampling_rate_hz"]
+        if rate.status is not MetadataStatus.CONFIRMED or rate.value is None:
+            self.mua_preview_status.setText(
+                f"calcMUA preview requires a confirmed sampling rate; current status is {rate.status.value}."
+            )
+            self._render_mua_preview_result(())
+            return
+        if self.mua_follow_selection_check.isChecked():
+            channels = state.selected_channel_indices
+        else:
+            channels = tuple(
+                int(self.mua_calculation_channels.item(i).data(Qt.UserRole))
+                for i in range(self.mua_calculation_channels.count())
+                if self.mua_calculation_channels.item(i).checkState() == Qt.Checked
+            )
+        if not channels:
+            self.mua_preview_status.setText("Select one or more channels for the preview.")
+            self._render_mua_preview_result(())
+            return
+        try:
+            stdmin = self._float_parameter("stdmin", self.mua_stdmin.text())
+            bandwidth = self._float_parameter("muawin bandwidth in seconds", self.mua_bandwidth.text())
+            num_points = self._integer_parameter("num_points", self.mua_num_points.text())
+            if num_points <= 0:
+                raise ValueError("num_points must be a positive integer.")
+            mode = self.mua_mode_box.currentData()
+            if mode not in {"rel", "abs"}:
+                raise ValueError("Select an explicit calcMUA output mode.")
+        except (TypeError, ValueError) as exc:
+            self.mua_preview_status.setText(f"Preview parameters are incomplete or invalid: {exc}")
+            self._render_mua_preview_result(())
+            return
+        if self._execution_in_flight:
+            self.mua_preview_status.setText("Waiting for the approved analysis to finish before previewing.")
+            return
+        task = lambda: mua_preview(
+            self.dataset_store,
+            registration,
+            channels=tuple(int(item) for item in channels),
+            interval=interval,
+            sampling_rate_hz=float(rate.value),
+            stdmin=stdmin,
+            bandwidth_s=bandwidth,
+            mode=str(mode),
+            num_points=num_points,
+            maximum_points=1400,
+        )
+        self._start_view_worker("mua_preview", task)
+
+    def _render_mua_preview_result(self, results: tuple[dict[str, object], ...]) -> None:
+        self.mua_preview_figure.clear()
+        axis = self.mua_preview_figure.add_subplot(111)
+        if not results:
+            axis.text(
+                0.5, 0.5, self.mua_preview_status.text(),
+                ha="center", va="center", wrap=True, transform=axis.transAxes,
+            )
+            axis.set_axis_off()
+            self.mua_preview_canvas.draw_idle()
+            return
+        dataset = self.active_dataset
+        rate_entry = dataset.exploration.summary.metadata["sampling_rate_hz"]
+        rate = (
+            float(rate_entry.value)
+            if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
+            else None
+        )
+        units = dataset.exploration.summary.metadata["units"]
+        units_label = (
+            str(units.value)
+            if units.value is not None and units.status is not MetadataStatus.UNKNOWN
+            else "unknown"
+        )
+        trace_axis = axis.twinx()
+        for result in results:
+            indices = np.asarray(result["sample_indices"], dtype=np.int64)
+            x_values = indices / rate if rate is not None else indices
+            channel = int(result["channel_index"])
+            (source_line,) = axis.plot(
+                x_values, result["source_values"], linewidth=0.55, alpha=0.45,
+                label=f"Ch {channel} source",
+            )
+            trace_axis.plot(
+                x_values, result["mua_values"], linewidth=1.1, color=source_line.get_color(),
+                linestyle="--", label=f"Ch {channel} calcMUA preview",
+            )
+        axis.set_ylabel(f"Source amplitude ({units_label})")
+        trace_axis.set_ylabel("calcMUA output (s⁻¹ for rel; events s⁻¹ for abs)")
+        axis.set_xlabel(
+            "Time relative to original recording sample zero (s; no acquisition origin asserted)"
+            if rate is not None else "Original recording sample index (0-based)"
+        )
+        axis.set_title("Interactive calcMUA preview · selected interval · not saved")
+        lines, labels = axis.get_legend_handles_labels()
+        trace_lines, trace_labels = trace_axis.get_legend_handles_labels()
+        axis.legend(lines + trace_lines, labels + trace_labels, loc="best", fontsize="small")
+        self.mua_preview_figure.tight_layout()
+        self.mua_preview_canvas.draw_idle()
+        interval = self.scientific_selection.analysis_interval
+        self.mua_preview_status.setText(
+            f"Preview only · {len(results)} independently calculated channel(s), "
+            f"samples [{interval.start}, {interval.stop}); display extrema are downsampled. "
+            "No artifact or execution record is created. Use Prepare calcMUA and explicit approval for a saved result."
+        )
+
+    def _on_mua_preview_click(self, event) -> None:
+        if event.xdata is None or self.active_registration is None or self.navigation_state is None:
+            return
+        rate = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        sampling_rate = (
+            float(rate.value)
+            if rate.status is MetadataStatus.CONFIRMED and rate.value is not None
+            else None
+        )
+        try:
+            sample = sample_index_from_coordinate(
+                float(event.xdata), sample_count=self.navigation_state.sample_count,
+                sampling_rate_hz=sampling_rate,
+            )
+        except (TypeError, ValueError):
+            return
+        width = self.navigation_state.visible_window.stop - self.navigation_state.visible_window.start
+        start = min(max(sample - width // 2, 0), self.navigation_state.sample_count - width)
+        self.navigation_state.zoom(start, start + width)
+        self._set_scientific_selection(
+            viewport=self.navigation_state.visible_window,
+            cursor_sample_index=sample,
+        )
+        self.workspace_tabs.setCurrentIndex(0)
+        self._redraw_navigation_view()
+
+    def _sync_mua_preview_navigation_limits(self, _event=None) -> None:
+        if (
+            self.navigation_state is None
+            or self.workspace_tabs.currentIndex() != 3
+            or not self.mua_preview_figure.axes
+        ):
+            return
+        left, right = self.mua_preview_figure.axes[0].get_xlim()
+        rate_entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        rate = (
+            float(rate_entry.value)
+            if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
+            else None
+        )
+        try:
+            previous = self.navigation_state.visible_window
+            self.navigation_state.set_from_axis_limits(left, right, sampling_rate_hz=rate)
+            if self.navigation_state.visible_window != previous:
+                self._set_scientific_selection(viewport=self.navigation_state.visible_window)
+                self._redraw_navigation_view()
+        except ValueError:
+            return
 
     def _on_mua_average_selection_changed(self, _value=None) -> None:
         self._invalidate_prepared("MUA averaging inputs changed")
@@ -3511,7 +4925,7 @@ class MainWindow(QMainWindow):
             num_points = self._integer_parameter("num_points", self.mua_num_points.text())
             if num_points <= 0:
                 raise ValueError("num_points must be a positive integer.")
-            visible = self.navigation_state.visible_window
+            visible = self._analysis_sample_window()
             sample_interval = SampleInterval(start=visible.start, stop=visible.stop)
             batch_id = str(uuid4())
             metadata = self.active_dataset.exploration.summary.metadata
@@ -3621,6 +5035,7 @@ class MainWindow(QMainWindow):
         self._view_generations[view_name] += 1
         generation = self._view_generations[view_name]
         thread = QThread(self)
+        thread.setProperty("view_name", view_name)
         worker = _ViewWorker(view_name, generation, task)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -3631,14 +5046,34 @@ class MainWindow(QMainWindow):
         self._view_workers.append((thread, worker))
         thread.start()
 
-    def _cleanup_view_worker(self, thread: QThread, worker: _ViewWorker) -> None:
+    def _has_active_view_worker(self, view_name: str) -> bool:
+        return any(
+            thread.property("view_name") == view_name and thread.isRunning()
+            for thread, _worker in self._view_workers
+        )
+
+    def _cleanup_view_worker(self, thread: QThread, _worker: _ViewWorker) -> None:
+        view_name = thread.property("view_name")
         self._view_workers = [pair for pair in self._view_workers if pair[0] is not thread]
         thread.deleteLater()
+        if view_name == "waveform_preview" and self._preview_pending[view_name]:
+            self._preview_pending[view_name] = False
+            self._waveform_preview_timer.start()
+        elif view_name == "mua_preview" and self._preview_pending[view_name]:
+            self._preview_pending[view_name] = False
+            self._mua_preview_timer.start()
 
     def _on_view_finished(self, name: str, generation: int, result, error) -> None:
         if generation != self._view_generations.get(name):
             return
         if error is not None:
+            if name == "waveform_preview":
+                self.waveform_preview_status.setText(f"Preview failed: {error}")
+                self.waveform_inspector_status.setText(f"Preview failed: {error}")
+                return
+            if name == "mua_preview":
+                self.mua_preview_status.setText(f"Preview failed: {error}")
+                return
             label = (
                 self.waveform_display_label
                 if name == "waveform"
@@ -3648,11 +5083,18 @@ class MainWindow(QMainWindow):
             )
             label.setText(f"Could not load {name} artifact: {error}")
             return
-        if name == "waveform":
+        if name == "waveform_preview":
+            self._waveform_preview_data = result
+            self._render_waveform_preview_result(result)
+        elif name == "mua_preview":
+            self._mua_preview_data = result
+            self._render_mua_preview_result(result)
+        elif name == "waveform":
             self._waveform_artifact_view = result
             self._populate_waveform_event_picker(result)
             self._populate_waveform_excluded_table(result)
             self._render_waveform_view()
+            self._schedule_waveform_preview()
             record = self._current_waveform_record
             source_id = record.input_reference.dataset_id if record and record.input_reference else None
             if self.active_registration is None or source_id != self.active_registration.dataset.dataset_id:
@@ -3907,6 +5349,10 @@ class MainWindow(QMainWindow):
             width = self.navigation_state.visible_window.stop - self.navigation_state.visible_window.start
             start = min(max(sample - width // 2, 0), self.navigation_state.sample_count - width)
             self.navigation_state.zoom(start, start + width)
+            self._set_scientific_selection(
+                viewport=self.navigation_state.visible_window,
+                cursor_sample_index=sample,
+            )
             self.workspace_tabs.setCurrentIndex(0)
             self._redraw_navigation_view()
             return
@@ -3941,6 +5387,10 @@ class MainWindow(QMainWindow):
         self.workspace_tabs.setCurrentIndex(0)
         self._inspecting_event = True
         self.navigation_state.zoom(start, stop)
+        self._set_scientific_selection(
+            viewport=self.navigation_state.visible_window,
+            cursor_sample_index=sample,
+        )
         self._redraw_navigation_view()
         self._inspecting_event = False
 
@@ -3961,8 +5411,11 @@ class MainWindow(QMainWindow):
             else None
         )
         try:
+            previous = self.navigation_state.visible_window
             self.navigation_state.set_from_axis_limits(left, right, sampling_rate_hz=rate)
-            self._redraw_navigation_view()
+            if self.navigation_state.visible_window != previous:
+                self._set_scientific_selection(viewport=self.navigation_state.visible_window)
+                self._redraw_navigation_view()
         except ValueError:
             return
 
@@ -4109,6 +5562,7 @@ class MainWindow(QMainWindow):
     def _load_waveform_record(self, record: ExecutionRecord) -> None:
         if self.store is None or record.output is None:
             return
+        self.workspace_tabs.setCurrentIndex(1)
         reference = record.data_references[0]
         if self.active_registration is None or reference.dataset.dataset_id != self.active_registration.dataset.dataset_id:
             self.waveform_display_label.setText(
@@ -4135,7 +5589,6 @@ class MainWindow(QMainWindow):
             return
         if self.waveform_channel_box.currentData() is None:
             self.waveform_channel_box.setCurrentIndex(0)
-        self.workspace_tabs.setCurrentWidget(self.workspace_tabs.widget(1))
         self._request_waveform_view()
 
     def _populate_waveform_event_picker(self, view: dict[str, object]) -> None:
@@ -4308,9 +5761,10 @@ class MainWindow(QMainWindow):
         if waveform_record.output.detection_reference != f"execution://{detector_record.execution_id}":
             return
         event_id = str(event["event_id"])
-        self.workspace_tabs.setCurrentIndex(1)
         self.waveform_event_box.setEditText(event_id)
-        self._request_waveform_view(event_id)
+        self._schedule_waveform_preview()
+        if not self.waveform_follow_selection_check.isChecked():
+            self._request_waveform_view(event_id)
 
     def _link_waveform_to_detection(self, event_id: str) -> None:
         waveform_record = self._current_waveform_record
@@ -4355,8 +5809,8 @@ class MainWindow(QMainWindow):
         if self.store is None:
             QMessageBox.information(
                 self,
-                "Project required",
-                "Select or create a project first. Then review and approve the operation.",
+                "Session storage required",
+                "Load a dataset to start a quick session, or open a project. Then review and approve the operation.",
             )
             return
         confirmation = QMessageBox.question(
@@ -4470,6 +5924,10 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Analysis failed", str(error))
             return
         self._execution_records.append(record)
+        if record.status is ExecutionStatus.SUCCEEDED and self._quick_session_root is not None:
+            self._quick_session_dirty = True
+        if record.status is ExecutionStatus.SUCCEEDED and self._quick_session_root is not None:
+            self._quick_session_dirty = True
         if record.provenance.approval_id in self._assistant_approval_ids:
             self._assistant_approval_ids.discard(record.provenance.approval_id)
             self.chat_history.append(
@@ -4479,12 +5937,22 @@ class MainWindow(QMainWindow):
         is_current_dataset = dataset_generation == self._dataset_generation
         if record.operation_id in {NEGATIVE_DETECTOR_ID, SIGNED_PEAK_ID}:
             if record.status is ExecutionStatus.SUCCEEDED:
+                if is_current_dataset:
+                    self.workspace_tabs.setCurrentIndex(0)
                 self._detector_records[record.execution_id] = record
                 self._current_record = record
                 self._current_events = self._events_from_record(record)
                 self._result_stale = not is_current_dataset
+                if is_current_dataset and self.scientific_selection.dataset_id is not None:
+                    self._set_scientific_selection(
+                        active_detection_id=str(record.execution_id),
+                        selected_event_id=None,
+                    )
                 self._populate_event_table()
                 self._refresh_detector_execution_choices()
+                source_index = self.waveform_source_box.findData(record.execution_id)
+                if source_index >= 0:
+                    self.waveform_source_box.setCurrentIndex(source_index)
                 count = len(self._current_events)
                 state = f"Completed — {count} event(s)"
                 if self._result_stale:
@@ -4540,6 +6008,8 @@ class MainWindow(QMainWindow):
                 self._register_mua_result(record, average=True)
                 self._current_mua_record = None
                 self.mua_display_label.setText("Averaged MUAtrace artifact created; opening it for display…")
+                if is_current_dataset:
+                    self.workspace_tabs.setCurrentIndex(3)
                 self._on_mua_display_changed()
             else:
                 message = record.error.message if record.error is not None else "unknown averaging error"
@@ -4572,6 +6042,8 @@ class MainWindow(QMainWindow):
         if thread is not None:
             thread.deleteLater()
         self._update_action_state()
+        if self.mua_preview_check.isChecked():
+            self._schedule_mua_preview()
 
     def retry_save_execution_record(self) -> None:
         record = self._pending_save_record
@@ -4674,6 +6146,15 @@ class MainWindow(QMainWindow):
         else:
             details.append("Time in seconds unavailable: sampling rate is not confirmed.")
         self.event_details.setPlainText("\n".join(details))
+        if self.scientific_selection.dataset_id is not None:
+            self._set_active_channel(int(item["channel_index"]))
+            self._set_scientific_selection(
+                active_detection_id=str(record.execution_id),
+                active_channel_index=int(item["channel_index"]),
+                cursor_sample_index=sample,
+                selected_event_id=str(item["event_id"]),
+            )
+            self._schedule_isi_preview()
         if not self._linking_event:
             self._highlight_waveform_event(item, record)
 
@@ -4718,12 +6199,12 @@ class MainWindow(QMainWindow):
             if rate.status is MetadataStatus.CONFIRMED and rate.value is not None
             else None
         )
-        window = navigation.visible_window
         for axis, channel in self._plot_channel_by_axis.items():
             scatter = self._event_scatters.get(axis)
             if scatter is None:
-                scatter = axis.scatter([], [], s=20, marker="v", zorder=4)
+                scatter = axis.scatter([], [], s=25, marker="v", zorder=4, picker=6)
                 self._event_scatters[axis] = scatter
+            window = self._channel_viewport(channel)
             channel_events = [
                 item for item in self._current_events
                 if item["channel_index"] == channel
@@ -4740,6 +6221,25 @@ class MainWindow(QMainWindow):
             scatter.set_facecolor("0.5" if self._result_stale else "tab:red")
             scatter.set_edgecolor("black")
             scatter.set_visible(bool(channel_events))
+            self._scatter_events[scatter] = channel_events
+
+    def _on_spike_pick(self, event) -> None:
+        channel_events = self._scatter_events.get(event.artist)
+        indices = getattr(event, "ind", ())
+        if not channel_events or not indices:
+            return
+        position = int(indices[0])
+        if not 0 <= position < len(channel_events):
+            return
+        item = channel_events[position]
+        row = next(
+            (index for index, current in enumerate(self._current_events)
+             if current["event_id"] == item["event_id"]),
+            None,
+        )
+        if row is not None:
+            self.event_table.selectRow(row)
+            self._select_detected_event(row, 0)
 
     def _assistant_state(self) -> AssistantApplicationState:
         """Take a metadata-only view of the current app context for local tools."""
@@ -4871,6 +6371,7 @@ class MainWindow(QMainWindow):
                 if self.literature_library_box.item(i).checkState() == Qt.Checked
             )
             self._literature_store.set_active_libraries(active)
+            self._mark_quick_library_dirty()
             self._refresh_literature_documents()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Library selection unavailable", str(exc))
@@ -4886,6 +6387,7 @@ class MainWindow(QMainWindow):
             self._literature_store.set_assistant_visibility(
                 library_id, document_id, item.checkState() == Qt.Checked
             )
+            self._mark_quick_library_dirty()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Document visibility unavailable", str(exc))
 
@@ -4915,6 +6417,7 @@ class MainWindow(QMainWindow):
             self._literature_store.create_library(
                 self.literature_name_input.text(), self.literature_scope_box.currentData()
             )
+            self._mark_quick_library_dirty()
             self.literature_name_input.clear()
             self._refresh_literature_libraries()
         except (OSError, ValueError) as exc:
@@ -4963,6 +6466,8 @@ class MainWindow(QMainWindow):
         if store is not self._literature_store or generation != self._assistant_generation:
             return
         imported, failures = result
+        if imported:
+            self._mark_quick_library_dirty()
         self._refresh_literature_documents()
         self.literature_results.setPlainText(
             f"Imported {imported} document(s).\n" + "\n".join(failures)
@@ -4993,6 +6498,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self._literature_store.remove_document(library_id, document_id)
+            self._mark_quick_library_dirty()
             self._refresh_literature_documents()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Document could not be removed", str(exc))
@@ -5065,6 +6571,7 @@ class MainWindow(QMainWindow):
                 library_id, document.document_id, metadata,
                 provenance_note="researcher_explicit_status_selection",
             )
+            self._mark_quick_library_dirty()
             self._refresh_literature_documents()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Metadata update failed", str(exc))
@@ -5106,6 +6613,7 @@ class MainWindow(QMainWindow):
                 document_id=previous.document_id,
                 replace_existing=True,
             )
+            self._mark_quick_library_dirty()
             self._refresh_literature_documents()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Replacement failed", str(exc))
@@ -5180,6 +6688,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self._literature_store.import_manifest(path)
+            self._mark_quick_library_dirty()
             self._refresh_literature_libraries()
             self.literature_results.setPlainText("Manifest imported. Document payloads and extracted passages are intentionally absent; source documents must be explicitly re-imported before search.")
         except (OSError, ValueError) as exc:
@@ -5345,6 +6854,7 @@ class MainWindow(QMainWindow):
             if not accepted:
                 return
             installed = service.import_pack(source, activate=False, scope=scope)
+            self._mark_quick_library_dirty()
             self._refresh_literature_libraries()
             self.literature_results.setPlainText(
                 f"Installed {manifest.name} {manifest.version} as inactive library {installed.library_id}. "
@@ -5371,6 +6881,7 @@ class MainWindow(QMainWindow):
             KnowledgePackService(self._literature_store).remove(
                 library.knowledge_pack_id, library.knowledge_pack_version
             )
+            self._mark_quick_library_dirty()
             self._refresh_literature_libraries()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Knowledge Pack removal failed", str(exc))
@@ -5442,6 +6953,8 @@ class MainWindow(QMainWindow):
         self.ollama_host_input.setEnabled(local_selected)
         self.ollama_model_box.setEnabled(local_selected)
         self.ollama_refresh_button.setEnabled(local_selected)
+        self.ollama_controls.setVisible(local_selected)
+        self.openai_config_label.setVisible(not local_selected)
         self._ollama_status_generation += 1
         self._update_assistant_provider_status()
 
@@ -5517,6 +7030,9 @@ class MainWindow(QMainWindow):
         if generation != self._ollama_status_generation:
             return
         if error is not None:
+            self.assistant_status_label.setText(
+                "Ollama — error; see assistant activity for details"
+            )
             self.assistant_activity_label.setText(f"Ollama status check failed: {error}")
             return
         self._ollama_status = status
@@ -5574,7 +7090,11 @@ class MainWindow(QMainWindow):
                 self.assistant_status_label.setText(
                     f"Ollama selected ({self._ollama_model}) — service not checked; refresh local models."
                 )
+            self.ollama_controls.setVisible(True)
+            self.openai_config_label.setVisible(False)
             return
+        self.ollama_controls.setVisible(False)
+        self.openai_config_label.setVisible(True)
         if self._assistant_provider.is_configured:
             self.assistant_status_label.setText(
                 f"OpenAI configured ({getattr(self._assistant_provider, 'model', 'configured model')}) "
@@ -5745,6 +7265,11 @@ class MainWindow(QMainWindow):
         if error is not None:
             message = scrub_sensitive_text(str(error), limit=1000)
             cancelled = "cancel" in message.lower()
+            if not cancelled:
+                provider_name = "Ollama" if self._assistant_provider_kind == "ollama" else "OpenAI"
+                self.assistant_status_label.setText(
+                    f"{provider_name} — request error; see activity for details"
+                )
             self.assistant_activity_label.setText(
                 "Request cancelled; no late response was applied."
                 if cancelled
@@ -5791,6 +7316,10 @@ class MainWindow(QMainWindow):
                                 f"<pre>{html.escape(str(source.get('text', '')))}</pre>"
                             )
         self.chat_history.append(f"<b>Assistant:</b> {html.escape(turn.answer)}")
+        if self._assistant_provider_kind == "openai":
+            self.assistant_status_label.setText(
+                f"OpenAI — request succeeded ({getattr(self._assistant_provider, 'model', 'configured model')})"
+            )
         self._add_assistant_proposals(turn.proposals)
         if turn.proposals:
             self.assistant_activity_label.setText(
@@ -5955,6 +7484,25 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        if self._quick_session_root is not None:
+            answer = QMessageBox.No
+            if self._quick_session_dirty:
+                answer = QMessageBox.question(
+                    self,
+                    "Unsaved quick session",
+                    "This temporary session contains unsaved scientific results or local library changes. "
+                    "Save it as a project before closing? Choose No to discard it.",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                    QMessageBox.Cancel,
+                )
+            if answer == QMessageBox.Cancel:
+                event.ignore()
+                return
+            if answer == QMessageBox.Yes and not self.save_quick_session_as_project():
+                event.ignore()
+                return
+            if answer == QMessageBox.No:
+                self._discard_quick_session()
         if self.active_registration is not None:
             try:
                 self.dataset_store.unregister(self.active_registration.session_handle)
