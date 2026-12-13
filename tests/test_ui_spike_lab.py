@@ -629,6 +629,22 @@ def test_sampling_rate_confirmation_enables_millisecond_windows_explicitly(
     assert window.active_dataset.exploration.summary.metadata["sampling_rate_hz"].status.value == "confirmed"
 
 
+def test_manual_demo_mat_is_available_and_documented(tmp_path):
+    demo_path = Path(__file__).parents[1] / "examples" / "synthetic_neural_recording" / "demo_recording.mat"
+    assert demo_path.is_file()
+    prepared = prepare_dataset(
+        demo_path,
+        select_mat_variable=lambda _message: "channel_neural_data",
+        confirm_channel_axis=lambda _shape: 0,
+    )
+    assert prepared is not None
+    assert prepared.exploration.summary.channel_count == 16
+    assert prepared.exploration.summary.sample_count == 180000
+    assert prepared.exploration.summary.metadata["sampling_rate_hz"].status.value == "unknown"
+    assert "30000 Hz" in (demo_path.parent / "README.md").read_text(encoding="utf-8")
+    prepared.close()
+
+
 def test_live_mua_preview_is_bounded_display_only_and_requires_explicit_interval(
     window, tmp_path, app, monkeypatch
 ):

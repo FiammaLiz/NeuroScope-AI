@@ -1,0 +1,49 @@
+{
+  "synthetic": true,
+  "seed": 2027,
+  "duration_s": 6,
+  "neural_sampling_rate_hz": 30000,
+  "audio_sampling_rate_hz": 30000,
+  "lfp_sampling_rate_hz": 30000,
+  "mua_sampling_rate_hz": 1000,
+  "neural_units": "uV",
+  "lfp_units": "uV",
+  "audio_units": "arbitrary",
+  "mua_units": "events/s/channel",
+  "behavior_episodes_s": [
+    [
+      0.8,
+      2.4
+    ],
+    [
+      3.2,
+      5.4
+    ]
+  ],
+  "channel_groups": [
+    [
+      0,
+      1,
+      2,
+      3
+    ],
+    [
+      4,
+      5,
+      6,
+      7
+    ],
+    [
+      8,
+      9,
+      10,
+      11
+    ],
+    [
+      12,
+      13,
+      14,
+      15
+    ]
+  ]
+}
