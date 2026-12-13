@@ -30,7 +30,7 @@ def waveform_preview(
         for sample, event_id in centers
         if interval is None or interval.start <= sample < interval.stop
     ]
-    selected = eligible_centers if mode in {"overlay", "mean"} else eligible_centers[:1]
+    selected = eligible_centers if mode in {"overlay", "mean", "overlay_mean"} else eligible_centers[:1]
     waveform_length = pre_samples + post_samples + 1
     eligible: list[tuple[int, str | None]] = []
     excluded = 0
@@ -61,8 +61,19 @@ def waveform_preview(
     mean = np.zeros(waveform_length, dtype=np.float64)
     m2 = np.zeros(waveform_length, dtype=np.float64)
     count = 0
-    read_count = min(len(eligible), max_display) if mode == "overlay" else len(eligible)
-    for sample, _event_id in eligible[:read_count]:
+    if mode in {"overlay", "overlay_mean"} and len(eligible) > max_display:
+        # A fixed seed makes the display subset reproducible when the same
+        # detection and controls are selected again.
+        displayed_indices = np.sort(
+            np.random.default_rng(0).choice(len(eligible), size=max_display, replace=False)
+        )
+    else:
+        displayed_indices = np.arange(min(len(eligible), max_display)) if mode == "overlay" else np.arange(len(eligible))
+    displayed = {int(index) for index in displayed_indices}
+    displayed_centers = tuple(
+        eligible[index] for index in sorted(displayed)
+    )
+    for eligible_index, (sample, _event_id) in enumerate(eligible):
         start = sample - pre_samples
         stop = sample + post_samples + 1
         reference = registration.reference(
@@ -72,7 +83,7 @@ def waveform_preview(
         values = np.asarray(source, dtype=np.float64)
         if values.shape != (waveform_length,):
             raise ValueError("The bounded waveform read returned an unexpected shape.")
-        if mode in {"overlay", "selected", "segment"}:
+        if eligible_index in displayed and mode in {"overlay", "overlay_mean", "selected", "segment"}:
             traces.append(np.array(values, copy=True))
         count += 1
         delta = values - mean
@@ -83,13 +94,15 @@ def waveform_preview(
         "channel_index": channel_index,
         "offsets_samples": offsets,
         "traces": tuple(traces),
-        "mean": mean if mode == "mean" else None,
-        "standard_deviation": np.sqrt(m2 / count) if mode == "mean" else None,
+        "mean": mean if mode in {"mean", "overlay_mean"} else None,
+        "standard_deviation": np.sqrt(m2 / count) if mode in {"mean", "overlay_mean"} else None,
         "included_count": len(eligible),
-        "displayed_count": len(traces),
+        "displayed_count": len(traces) if traces else len(eligible),
+        "displayed_sample_indices": tuple(sample for sample, _event_id in displayed_centers),
+        "displayed_event_ids": tuple(event_id for _sample, event_id in displayed_centers),
         "excluded_count": excluded,
-        "first_event_id": eligible[0][1],
-        "first_sample_index": eligible[0][0],
+        "first_event_id": displayed_centers[0][1],
+        "first_sample_index": displayed_centers[0][0],
         "message": "",
     }
 

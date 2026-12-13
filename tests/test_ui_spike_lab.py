@@ -319,19 +319,189 @@ def test_workspace_preview_controls_do_not_invalidate_prepared_analysis(
     assert window.approve_button.isEnabled()
 
 
-def test_live_waveform_preview_reads_cursor_segment_without_creating_artifact(
+def test_detection_preview_is_visible_window_only_and_separate_from_confirmed_results(
     window, tmp_path, app
 ):
-    values = np.arange(100, dtype=np.float64)
+    values = np.random.default_rng(991).normal(0.0, 0.1, 160)
+    values[42] = -8.0
+    _install_dataset(window, values, tmp_path)
+    window._detector_preview_timer.stop()
+    window.navigation_state.zoom(30, 90)
+    window._set_scientific_selection(viewport=SampleWindow(30, 90))
+    window._start_detector_preview()
+    _wait_for_view_name(window, app, "detector_preview")
+
+    preview = window._detector_preview_data
+    assert preview["start"] == 30
+    assert preview["preview_length"] == 60
+    assert 42 in preview["samples"]
+    assert window._execution_records == []
+    assert window._current_record is None
+    assert "not saved" in window.detection_preview_status.text().lower()
+    assert window._threshold_artists
+    _axis, line = next(iter(window._threshold_artists.items()))
+    assert line.get_visible()
+    assert float(line.get_ydata()[0]) == pytest.approx(float(preview["threshold"]))
+
+    # Dragging the horizontal line maps an absolute plotted threshold back to
+    # the negative detector's native dimensionless MAD multiplier.
+    desired_threshold = -0.25
+    window._update_threshold_from_drag(desired_threshold)
+    expected_multiplier = desired_threshold / float(preview["noise"])
+    assert float(window.threshold.text()) == pytest.approx(expected_multiplier)
+    assert window._prepared_execution is None
+
+
+def test_signed_threshold_line_tracks_absolute_parameter_without_running_analysis(
+    window, tmp_path, app
+):
+    values = np.random.default_rng(992).normal(0.0, 0.08, 120)
+    values[60] = -4
+    _install_dataset(window, values, tmp_path)
+    window.detector_box.setCurrentIndex(window.detector_box.findData(SIGNED_ID))
+    window.signed_mode_box.setCurrentIndex(window.signed_mode_box.findData("absolute"))
+    window.signed_threshold.setText("-0.5")
+    window._detector_preview_timer.stop()
+    window._start_detector_preview()
+    _wait_for_view_name(window, app, "detector_preview")
+
+    window._update_threshold_from_drag(-0.2)
+    assert float(window.signed_threshold.text()) == pytest.approx(-0.2)
+    assert window._execution_records == []
+    assert window._current_record is None
+    assert float(next(iter(window._threshold_artists.values())).get_ydata()[0]) == pytest.approx(-0.5)
+
+
+def test_confirmed_detections_are_append_only_and_downstream_defaults_to_latest(
+    window, tmp_path, monkeypatch, app
+):
+    values = np.random.default_rng(993).normal(0.0, 0.1, 100)
+    values[40] = -8
+    _install_dataset(window, values, tmp_path)
+    _select_project(window, tmp_path / "append-only-detections")
+
+    ids = []
+    for threshold in ("-4", "-6"):
+        window.threshold.setText(threshold)
+        window.prepare_spike_detection()
+        _approve_dialogs(monkeypatch)
+        window.approve_and_run()
+        _wait_for_worker(window, app)
+        ids.append(window._current_record.execution_id)
+
+    persisted = window.store.load_execution_history()
+    assert len([item for item in persisted if item["operation_id"] == NEGATIVE_ID]) == 2
+    assert ids[0] != ids[1]
+    assert window.waveform_source_box.currentData() == ids[1]
+    assert window.isi_source_box.currentData() == ids[1]
+    assert window.detection_preview_status.text().startswith("Confirmed detection stored")
+
+
+def test_downstream_detection_default_is_channel_compatible(
+    window, tmp_path, monkeypatch, app
+):
+    values = np.zeros((120, 2), dtype=np.float64)
+    values[30, 0] = -8
+    values[40, 1] = -9
+    _install_dataset(window, values, tmp_path, channel_axis=1)
+    _select_project(window, tmp_path / "channel-specific-detections")
+
+    window.prepare_spike_detection()
+    _approve_dialogs(monkeypatch)
+    window.approve_and_run()
+    _wait_for_worker(window, app)
+    channel_zero_id = window._current_record.execution_id
+    assert window.waveform_source_box.currentData() == channel_zero_id
+
+    window.channel_box.setCurrentIndex(window.channel_box.findData(1))
+    window._detector_preview_timer.stop()
+    assert window.waveform_source_box.currentData() is None
+    assert window.isi_source_box.currentData() is None
+    window.prepare_spike_detection()
+    window.approve_and_run()
+    _wait_for_worker(window, app)
+    channel_one_id = window._current_record.execution_id
+    assert window.waveform_source_box.currentData() == channel_one_id
+    assert window.isi_source_box.currentData() == channel_one_id
+
+    window.channel_box.setCurrentIndex(window.channel_box.findData(0))
+    window._detector_preview_timer.stop()
+    assert window.waveform_source_box.currentData() == channel_zero_id
+    assert window.isi_source_box.currentData() == channel_zero_id
+
+
+def test_fixed_seed_waveform_display_subset_is_reproducible(monkeypatch, tmp_path):
+    from neuroscope.ui.main_window import _read_waveform_view
+
+    events = [
+        {"event_id": f"e{index}", "channel_index": 0, "waveform_row": index,
+         "original_sample_index": index + 10}
+        for index in range(12)
+    ]
+
+    class Artifact:
+        def __init__(self):
+            self.manifest = {"accepted_events": events, "excluded_events": [], "waveform_shape": [12, 5]}
+            self.waveforms = np.arange(60, dtype=np.float64).reshape(12, 5)
+
+        @staticmethod
+        def channel_summary(_channel):
+            return {}
+
+    class Context:
+        def __enter__(self):
+            return Artifact()
+
+        def __exit__(self, *_args):
+            return False
+
+    class Store:
+        def __init__(self, _root):
+            pass
+
+        @staticmethod
+        def open(_reference):
+            return Context()
+
+    monkeypatch.setattr(main_window_module, "WaveformArtifactStore", Store)
+    first = _read_waveform_view(tmp_path, "artifact", 0, 4, None, "random_fixed_seed")
+    second = _read_waveform_view(tmp_path, "artifact", 0, 4, None, "random_fixed_seed")
+    first_ids = [item["event_id"] for item in first["display_events"]]
+    second_ids = [item["event_id"] for item in second["display_events"]]
+    assert len(first_ids) == 4
+    assert first_ids == second_ids
+    assert first["selection_strategy"] == "random_fixed_seed"
+
+
+def test_manual_detection_then_waveform_view_uses_latest_channel_result(
+    window, tmp_path, app, monkeypatch
+):
+    values = np.zeros(100, dtype=np.float64)
+    values[40] = -8.0
     _install_dataset(window, values, tmp_path)
     window.waveform_pre_samples.setText("2")
     window.waveform_post_samples.setText("3")
-    window.waveform_preview_mode_box.setCurrentIndex(
-        window.waveform_preview_mode_box.findData("segment")
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "question",
+        lambda *args, **kwargs: pytest.fail("manual Detect Spikes must not open an approval dialog"),
     )
-    window._set_scientific_selection(cursor_sample_index=40, active_channel_index=0)
+    dismissed = []
+    monkeypatch.setattr(
+        window._assistant_tools,
+        "dismiss_proposal",
+        lambda proposal_id: dismissed.append(proposal_id),
+    )
+    window._assistant_approval_proposal_id = "pending-ai-proposal"
+    window.prepare_button.click()
+    _wait_for_worker(window, app)
+    assert dismissed == ["pending-ai-proposal"]
+    assert window._assistant_approval_proposal_id is None
+    assert window._current_record is not None
+    assert window._current_record.provenance.approved_by == "researcher_manual_action"
+    assert window.detection_count_label.text().startswith("1 detected spikes")
+    window.workspace_tabs.setCurrentIndex(1)
     window._waveform_preview_timer.stop()
-
     window._start_waveform_preview()
     _wait_for_view_name(window, app, "waveform_preview")
 
@@ -339,9 +509,124 @@ def test_live_waveform_preview_reads_cursor_segment_without_creating_artifact(
     np.testing.assert_array_equal(
         window._waveform_preview_data["traces"][0], values[38:44]
     )
-    assert "No artifact saved" in window.waveform_preview_status.text()
+    assert "Displayed 1 of 1" in window.waveform_preview_status.text()
     assert window._prepared_execution is None
-    assert window._execution_records == []
+    assert len(window._execution_records) == 1
+
+
+def test_waveform_controls_auto_update_deterministically_without_new_execution(
+    window, tmp_path, app
+):
+    values = np.zeros(160, dtype=np.float64)
+    values[[25, 65, 105, 145]] = [-5.0, -6.0, -7.0, -8.0]
+    _install_dataset(window, values, tmp_path)
+    window.prepare_button.click()
+    _wait_for_worker(window, app)
+    record_count = len(window._execution_records)
+    window.waveform_pre_samples.setText("2")
+    window.waveform_post_samples.setText("2")
+    window.waveform_max_display.setValue(2)
+    window.workspace_tabs.setCurrentIndex(1)
+    window._waveform_preview_timer.stop()
+    window._start_waveform_preview()
+    _wait_for_view_name(window, app, "waveform_preview")
+
+    assert window._waveform_preview_data["included_count"] == 4
+    assert window._waveform_preview_data["displayed_count"] == 2
+    first_selection = window._waveform_preview_data["first_sample_index"]
+    displayed_samples = window._waveform_preview_data["displayed_sample_indices"]
+    window.waveform_pre_samples.setText("3")
+    window._waveform_preview_timer.stop()
+    window._start_waveform_preview()
+    _wait_for_view_name(window, app, "waveform_preview")
+
+    assert window._waveform_preview_data["first_sample_index"] == first_selection
+    assert window._waveform_preview_data["displayed_sample_indices"] == displayed_samples
+    assert len(window._waveform_preview_data["offsets_samples"]) == 6
+    assert len(window._execution_records) == record_count
+    assert window._prepared_execution is None
+    assert window.waveform_source_box.isHidden()
+    assert window.prepare_waveforms_button.isHidden()
+
+
+def test_downstream_views_choose_latest_detection_per_selected_channel(
+    window, tmp_path, app
+):
+    values = np.zeros((2, 240), dtype=np.float64)
+    values[0, [30, 60]] = [-5.0, -6.0]
+    values[1, [40, 80, 130]] = [-5.0, -6.0, -7.0]
+    _install_dataset(window, values, tmp_path, channel_axis=0)
+    for channel in (0, 1):
+        window.channel_box.setCurrentIndex(window.channel_box.findData(channel))
+        window.workspace_tabs.setCurrentIndex(0)
+        window.prepare_button.click()
+        _wait_for_worker(window, app)
+    execution_count = len(window._execution_records)
+
+    for channel, expected_count in ((0, 2), (1, 3)):
+        window.waveform_channel_box.setCurrentIndex(
+            window.waveform_channel_box.findData(channel)
+        )
+        window.workspace_tabs.setCurrentIndex(1)
+        window._waveform_preview_timer.stop()
+        window._start_waveform_preview()
+        _wait_for_view_name(window, app, "waveform_preview")
+        assert window._waveform_preview_data["included_count"] == expected_count
+        assert window._waveform_preview_data["channel_index"] == channel
+
+        window.isi_channel_box.setCurrentIndex(window.isi_channel_box.findData(channel))
+        window.workspace_tabs.setCurrentIndex(2)
+        window._schedule_isi_preview()
+        assert f"Channel {channel}: {expected_count} detected events" in window.isi_preview_status.text()
+
+    assert len(window._execution_records) == execution_count
+
+
+def test_isi_view_uses_all_channel_events_without_manual_approval(
+    window, tmp_path, app, monkeypatch
+):
+    values = np.zeros(180, dtype=np.float64)
+    values[[30, 50, 90, 150]] = [-5.0, -6.0, -7.0, -8.0]
+    _install_dataset(window, values, tmp_path)
+    window.prepare_button.click()
+    _wait_for_worker(window, app)
+    record_count = len(window._execution_records)
+    window.isi_channel_box.setCurrentIndex(0)
+    window.workspace_tabs.setCurrentIndex(2)
+    window._schedule_isi_preview()
+
+    assert "4 detected events, 3 within-channel intervals" in window.isi_preview_status.text()
+    assert "mean/median use all intervals" in window.isi_preview_status.text()
+    assert "samples" in window.isi_preview_status.text()
+    assert len(window._execution_records) == record_count
+    assert window._prepared_execution is None
+    window.isi_bin_width.setValue(5.0)
+    assert len(window.isi_figure.axes) == 1
+    assert window.isi_source_box.isHidden()
+    assert window.prepare_isi_button.isHidden()
+
+
+def test_sampling_rate_confirmation_enables_millisecond_windows_explicitly(
+    window, tmp_path
+):
+    dataset = _install_dataset(window, np.zeros(100), tmp_path)
+    assert dataset.exploration.summary.metadata["sampling_rate_hz"].status.value == "unknown"
+    assert window.waveform_window_units.currentData() == "samples"
+    window.waveform_pre_samples.setText("1")
+    window.waveform_post_samples.setText("2")
+    assert window._waveform_window_sample_counts() == (1, 2)
+    window.waveform_window_units.setCurrentIndex(
+        window.waveform_window_units.findData("milliseconds")
+    )
+    with pytest.raises(ValueError, match="confirmed sampling rate"):
+        window._waveform_window_sample_counts()
+
+    window.set_confirmed_sampling_rate(30000.0)
+    window.waveform_pre_samples.setText("1")
+    window.waveform_post_samples.setText("2")
+    assert window._waveform_window_sample_counts() == (30, 60)
+    assert window.sampling_rate_status_label.text() == "Sampling rate: 30000 Hz [confirmed]"
+    assert window.active_dataset.exploration.summary.metadata["sampling_rate_hz"].status.value == "confirmed"
 
 
 def test_live_mua_preview_is_bounded_display_only_and_requires_explicit_interval(
@@ -916,16 +1201,9 @@ def test_waveform_view(
         assert recovered.waveform_figure.axes
     finally:
         recovered.close()
-
-
-    # Selecting a waveform identifies the detector event and navigates the signal view.
-    second_index = window.waveform_event_box.findData(f"{detector_record.execution_id}:2")
-    window.waveform_event_box.setCurrentIndex(second_index)
-    _wait_for_view(window, app, "waveform")
-    assert window._current_record is detector_record
-    assert window.event_table.currentRow() == 2
-    assert window.navigation_state.visible_window.start <= 100
-    assert window.navigation_state.visible_window.stop > 100
+    # Routine waveform controls no longer expose event/execution UUID pickers.
+    assert window.waveform_event_box.isHidden()
+    assert window.prepare_waveforms_button.isHidden()
 
 
 def test_isi_view(
@@ -981,6 +1259,17 @@ def test_isi_view(
     assert window.isi_figure.axes[0].get_xlabel() == "Inter-spike interval (samples)"
     assert "no events were modified" not in window.isi_display_label.text().lower()
     assert "not confirmed refractory violations" in window.isi_display_label.text().lower()
+    assert "discontinuities" in window.operation_review.toPlainText().lower()
+
+    # Histogram display controls affect only the view. The operation result and
+    # complete interval artifact remain unchanged.
+    window.isi_bin_width.setValue(5.0)
+    window.isi_max_display_interval.setText("25")
+    window.isi_log_scale.setChecked(True)
+    _wait_for_view(window, app, "isi")
+    assert window.isi_figure.axes[0].get_yscale() == "log"
+    assert window.isi_figure.axes[0].get_xlim() == pytest.approx((0.0, 25.0))
+    assert output.summaries[0].interval_count == 2
 
     first_interval = window._isi_page_rows[0]
     assert first_interval["starting_sample_index"] == 25

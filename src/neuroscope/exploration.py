@@ -155,11 +155,31 @@ class DatasetExploration:
 
         self._array = array
         self._dataset_id = profile.dataset_id
+        self._profile = profile
         self._channel_axis = channel_axis
         self._sample_axis = sample_axis
         self._channel_count = channel_count
         self._sample_count = sample_count
         self._summary = self._build_summary(array, profile)
+
+    @property
+    def profile(self) -> DatasetProfile:
+        """Current dataset profile, including researcher-confirmed metadata."""
+        return self._profile
+
+    def update_profile(self, profile: DatasetProfile) -> None:
+        """Update metadata without replacing or materializing the data source."""
+        if not isinstance(profile, DatasetProfile):
+            raise TypeError("profile must be a DatasetProfile.")
+        if profile.dataset_id != self._dataset_id:
+            raise ValueError("updated profile must preserve the dataset identity.")
+        if tuple(profile.shape) != tuple(self._array.shape) or profile.dtype != str(self._array.dtype):
+            raise ValueError("updated profile must preserve data shape and dtype.")
+        if profile.metadata.channel_axis != self._channel_axis:
+            raise ValueError("updated profile must preserve confirmed channel orientation.")
+        summary = self._build_summary(self._array, profile)
+        self._profile = profile
+        self._summary = summary
 
     @classmethod
     def from_array(

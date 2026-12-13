@@ -11,6 +11,7 @@ from typing import ClassVar
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from neuroscope.analysis.contracts import (
@@ -110,6 +111,7 @@ def test_chat_runs_off_gui_thread_and_proposal_requires_trusted_researcher_appro
         return OperationResult(UIOutput(result=input_data.count * parameters.factor))
 
     window = MainWindow()
+    window._open_assistant_window()
     _select_project(window, tmp_path)
     window.operation_registry.register(
         OperationDefinition(
@@ -160,6 +162,14 @@ def test_chat_runs_off_gui_thread_and_proposal_requires_trusted_researcher_appro
     proposal_text = window.assistant_proposal_details.toPlainText()
     assert "prepared only" in proposal_text.lower()
     assert "factor" in proposal_text
+    assert not window.operation_review_group.isChecked()
+    window.assistant_dialog.close()
+    app.processEvents()
+    assert calls == []
+    window.assistant_floating_button.click()
+    app.processEvents()
+    assert window.assistant_dialog.isVisible()
+    assert calls == []
 
     window.assistant_approve_button.click()
     _wait(app, lambda: not window._execution_in_flight)
@@ -170,6 +180,7 @@ def test_chat_runs_off_gui_thread_and_proposal_requires_trusted_researcher_appro
     assert history[0]["operation_id"] == "neuroscope.test.assistant-ui"
     assert history[0]["provenance"]["approved_by"] == "Researcher A"
     assert "Approved proposal outcome" in window.chat_history.toPlainText()
+    assert not window.operation_review_group.isChecked()
     window.close()
     app.processEvents()
 
@@ -270,16 +281,21 @@ def test_provider_selector_uses_local_ollama_without_openai_fallback(app, monkey
     MemorySettings.values = {}
     monkeypatch.setattr(main_window_module, "QSettings", MemorySettings)
     window = MainWindow()
-    assert window.openai_config_label.isVisibleTo(window)
-    assert not window.ollama_controls.isVisibleTo(window)
+    window._open_assistant_window()
+    assert window.assistant_dialog.isVisible()
+    assert window.assistant_dialog.windowModality() == Qt.NonModal
+    assert not window.assistant_settings_group.isChecked()
+    window.assistant_settings_group.setChecked(True)
+    assert window.openai_config_label.isVisibleTo(window.assistant_dialog)
+    assert not window.ollama_controls.isVisibleTo(window.assistant_dialog)
     window.assistant_provider_box.setCurrentIndex(
         window.assistant_provider_box.findData("ollama")
     )
     assert isinstance(window._assistant_provider, main_window_module.OllamaProvider)
     assert not window._assistant_provider.is_configured
     assert "Ollama selected" in window.assistant_status_label.text()
-    assert window.ollama_controls.isVisibleTo(window)
-    assert not window.openai_config_label.isVisibleTo(window)
+    assert window.ollama_controls.isVisibleTo(window.assistant_dialog)
+    assert not window.openai_config_label.isVisibleTo(window.assistant_dialog)
 
     window.ollama_model_box.addItem("qwen3:4b", "qwen3:4b")
     window.ollama_model_box.setCurrentIndex(0)
