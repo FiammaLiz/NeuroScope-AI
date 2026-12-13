@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 import numpy.typing as npt
+
+from ._filesystem import windows_long_path
 
 _ARTIFACT_REFERENCE = re.compile(r"artifact://waveforms/([0-9a-f-]{36})")
 _ISI_ARTIFACT_REFERENCE = re.compile(r"artifact://isi/([0-9a-f-]{36})")
@@ -35,7 +39,8 @@ class ISIArtifactStore:
     """Project-owned streaming storage for interval tables."""
 
     def __init__(self, root: str | Path, *, create_root: bool = True) -> None:
-        self.root = Path(root).resolve()
+        root_path = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
+        self.root = windows_long_path(root_path)
         if create_root:
             self.root.mkdir(parents=True, exist_ok=True)
 
@@ -87,9 +92,10 @@ class ISIArtifactWriter:
         self.store = store
         self.artifact_id = str(uuid4())
         self.reference = f"artifact://isi/{self.artifact_id}"
-        self._temporary_directory = store.root / f".pending-{self.artifact_id}"
+        self._temporary_directory = Path(
+            tempfile.mkdtemp(prefix=".p-", dir=store.root)
+        )
         self._final_directory = store.root / self.artifact_id
-        self._temporary_directory.mkdir()
         self._table_path = self._temporary_directory / "intervals.jsonl"
         self._stream = self._table_path.open("w", encoding="utf-8", newline="\n")
         self._row_count = 0
@@ -187,7 +193,8 @@ class WaveformArtifactStore:
     """
 
     def __init__(self, root: str | Path, *, create_root: bool = True) -> None:
-        self.root = Path(root).resolve()
+        root_path = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
+        self.root = windows_long_path(root_path)
         if create_root:
             self.root.mkdir(parents=True, exist_ok=True)
 
@@ -256,9 +263,10 @@ class WaveformArtifactWriter:
             raise TypeError("waveform artifact dtype must be numeric and non-object.")
         self.artifact_id = str(uuid4())
         self.reference = f"artifact://waveforms/{self.artifact_id}"
-        self._temporary_directory = store.root / f".pending-{self.artifact_id}"
+        self._temporary_directory = Path(
+            tempfile.mkdtemp(prefix=".p-", dir=store.root)
+        )
         self._final_directory = store.root / self.artifact_id
-        self._temporary_directory.mkdir()
         self._waveform_path = self._temporary_directory / "waveforms.npy"
         self._waveforms: npt.NDArray | None
         if shape[0]:

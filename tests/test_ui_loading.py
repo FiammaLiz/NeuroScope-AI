@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 from scipy.io import savemat
 
@@ -92,6 +93,8 @@ def test_valid_dataset_commits_into_provenance_preserving_quick_session(
     assert window.active_dataset is not None
     assert window.active_dataset.profile.metadata.channel_axis == 0
     assert window.project_label.text() == "recording.npy"
+    assert "Dataset: recording.npy" in window.assistant_context_label.text()
+    assert "Quick session" in window.assistant_context_label.text()
     assert tuple(window.channel_box.itemText(i) for i in range(3)) == (
         "Channel 1",
         "Channel 2",
@@ -416,12 +419,28 @@ def test_collapsible_panels_resize_and_context_controls_preserve_state(window, a
     window.main_splitter.setSizes([360, 920])
     app.processEvents()
     assert window.main_splitter.sizes()[0] > narrow_sizes[0]
+    expanded_workspace = window.workspace_tabs.size()
+    assert expanded_workspace.width() > 600
+    assert expanded_workspace.height() > 400
+    assert not window.operation_review_group.isChecked()
 
     window.chat_history.setPlainText("conversation retained")
-    window.assistant_toggle_button.setChecked(False)
-    assert window._assistant_panel_collapsed
-    window.assistant_toggle_button.setChecked(True)
+    window.assistant_toggle_button.click()
+    app.processEvents()
+    assert window.assistant_dialog.isVisible()
     assert not window._assistant_panel_collapsed
+    assert window.assistant_dialog.windowModality() == Qt.NonModal
+    window.workspace_tabs.setCurrentIndex(1)
+    assert window.workspace_tabs.currentIndex() == 1
+    window.assistant_dialog.resize(640, 720)
+    assert window.assistant_dialog.size().width() == 640
+    window.assistant_dialog.close()
+    app.processEvents()
+    assert not window.assistant_dialog.isVisible()
+    assert window._assistant_panel_collapsed
+    window.assistant_floating_button.click()
+    app.processEvents()
+    assert window.assistant_dialog.isVisible()
     assert window.chat_history.toPlainText() == "conversation retained"
 
     window.sidebar_toggle_button.click()

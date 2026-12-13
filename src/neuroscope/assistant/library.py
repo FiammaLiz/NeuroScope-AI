@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, model_validator
 
+from .._filesystem import windows_long_path
 from ..analysis.contracts import OperationModel
 
 LIBRARY_SCHEMA_VERSION = 1
@@ -168,7 +170,8 @@ class LiteratureLibraryStore:
     """Atomic, local catalog. One root may contain multiple isolated libraries."""
 
     def __init__(self, root: str | Path, *, create: bool = True) -> None:
-        self.root = Path(root).resolve()
+        root_path = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
+        self.root = windows_long_path(root_path)
         self.catalog_path = self.root / "catalog.json"
         self.selection_path = self.root / "active_corpus.json"
         self._create = create
@@ -837,22 +840,28 @@ def _utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _atomic_json(path: Path, value: object) -> None:
+def _atomic_write(path: Path, data: bytes) -> None:
+    path = windows_long_path(Path(path).absolute())
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
-    temporary = path.parent / f".{path.name}.{uuid4()}.tmp"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".ns-", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
     try:
-        temporary.write_text(data, encoding="utf-8")
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(data)
         os.replace(temporary, path)
     finally:
+        if descriptor >= 0:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
+
+
+def _atomic_json(path: Path, value: object) -> None:
+    data = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
+    _atomic_write(path, data.encode("utf-8"))
 
 
 def _atomic_bytes(path: Path, value: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.parent / f".{path.name}.{uuid4()}.tmp"
-    try:
-        temporary.write_bytes(value)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _atomic_write(path, value)

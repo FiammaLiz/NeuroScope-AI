@@ -10,10 +10,13 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractItemView, QApplication
 
+from neuroscope._filesystem import windows_long_path
 from neuroscope.assistant.library import (
     LibraryDocumentMetadata,
     LiteratureLibraryError,
     LiteratureLibraryStore,
+    _atomic_bytes,
+    _atomic_json,
     _extract,
 )
 from neuroscope.assistant.literature import (
@@ -41,6 +44,38 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
     path = tmp_path / name
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_atomic_writes_support_deep_directories_and_long_destination_names(tmp_path):
+    deep_parent = tmp_path.joinpath(*(f"nested-{index:02d}" for index in range(20)))
+    assert len(str(deep_parent)) > 300
+
+    json_path = deep_parent / ("record-" + "x" * 228 + ".json")
+    bytes_path = deep_parent / ("payload-" + "y" * 225 + ".bin")
+
+    _atomic_json(json_path, {"value": "written atomically"})
+    _atomic_bytes(bytes_path, b"binary payload")
+
+    assert json.loads(windows_long_path(json_path).read_text(encoding="utf-8")) == {
+        "value": "written atomically"
+    }
+    assert windows_long_path(bytes_path).read_bytes() == b"binary payload"
+    assert list(windows_long_path(deep_parent).glob(".ns-*.tmp")) == []
+
+
+def test_literature_store_supports_deep_storage_roots_and_reopening(tmp_path):
+    root = tmp_path.joinpath(*(f"library-root-{index:02d}" for index in range(18)))
+    source = _write(tmp_path, "deep-root-source.md", "A short retained methods note.")
+    store = LiteratureLibraryStore(root)
+    library = store.create_library("Deep storage", "personal")
+    document = store.import_document(
+        library.library_id, source, retain_original=True
+    )
+
+    reopened = LiteratureLibraryStore(root, create=False)
+
+    assert reopened.get_document(library.library_id, document.document_id) == document
+    assert reopened.load_passages(library.library_id, document.document_id)
 
 
 def test_multiple_library_scopes_selection_and_independent_retrieval(tmp_path):

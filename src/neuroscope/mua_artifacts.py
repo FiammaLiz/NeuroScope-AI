@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -12,6 +13,8 @@ from uuid import uuid4
 
 import numpy as np
 import numpy.typing as npt
+
+from ._filesystem import windows_long_path
 
 _REFERENCE = re.compile(r"artifact://mua/([0-9a-f-]{36})")
 _ARRAY_FILES = {
@@ -53,7 +56,8 @@ class MUAArtifactStore:
     """Write-once, project-owned calcMUA arrays and their compact manifest."""
 
     def __init__(self, root: str | Path, *, create_root: bool = True) -> None:
-        self.root = Path(root).resolve()
+        root_path = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
+        self.root = windows_long_path(root_path)
         if create_root:
             self.root.mkdir(parents=True, exist_ok=True)
 

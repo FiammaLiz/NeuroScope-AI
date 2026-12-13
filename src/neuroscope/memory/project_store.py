@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .._filesystem import windows_long_path
 from ..analysis.operations import ExecutionRecord
 from ..artifacts import ISIArtifactStore, WaveformArtifactStore
 from ..domain import DatasetProfile
@@ -29,6 +30,7 @@ class ProjectManifest(BaseModel):
 
 def _atomic_json(path: Path, payload: object, *, prefix: str) -> None:
     encoded = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+    path = windows_long_path(path.absolute())
     temporary = path.parent / f".{prefix}-{uuid4()}.tmp"
     try:
         temporary.write_text(encoded, encoding="utf-8")
@@ -59,43 +61,44 @@ class ProjectStore:
 
     def __init__(self, root: str | Path, *, create: bool = True):
         self.root = Path(root)
-        root_existed = self.root.exists()
+        self._filesystem_root = windows_long_path(self.root.absolute())
+        root_existed = self._filesystem_root.exists()
         if create:
-            self.root.mkdir(parents=True, exist_ok=True)
-        elif not self.root.is_dir():
+            self._filesystem_root.mkdir(parents=True, exist_ok=True)
+        elif not self._filesystem_root.is_dir():
             raise FileNotFoundError(f"Project directory does not exist: {self.root}")
-        self.manifest_path = self.root / self.MANIFEST_NAME
-        self.profile_path = self.root / "dataset_profile.json"
-        self.profiles_directory = self.root / "dataset_profiles"
-        self.source_identity_path = self.root / "dataset_source_identity.json"
-        self.source_resolution_path = self.root / "dataset_source_resolution.json"
-        self.history_path = self.root / "analysis_history.json"
-        self.execution_history_path = self.root / "execution_history.json"
-        self.pipelines_directory = self.root / "pipelines"
+        self.manifest_path = self._filesystem_root / self.MANIFEST_NAME
+        self.profile_path = self._filesystem_root / "dataset_profile.json"
+        self.profiles_directory = self._filesystem_root / "dataset_profiles"
+        self.source_identity_path = self._filesystem_root / "dataset_source_identity.json"
+        self.source_resolution_path = self._filesystem_root / "dataset_source_resolution.json"
+        self.history_path = self._filesystem_root / "analysis_history.json"
+        self.execution_history_path = self._filesystem_root / "execution_history.json"
+        self.pipelines_directory = self._filesystem_root / "pipelines"
         # Literature remains project-scoped by default; no corpus is shared with
         # another project unless a researcher explicitly imports its manifest.
         from ..assistant.library import LiteratureLibraryStore
 
         self.literature = LiteratureLibraryStore(
-            self.root / "literature", create=create
+            self._filesystem_root / "literature", create=create
         )
         from ..assistant.knowledge_packs import KnowledgePackService
 
         self.knowledge_packs = KnowledgePackService(self.literature)
         self.literature_recovery_status = "not_checked"
         self.artifacts = WaveformArtifactStore(
-            self.root / "artifacts" / "waveforms", create_root=create
+            self._filesystem_root / "artifacts" / "waveforms", create_root=create
         )
         self.isi_artifacts = ISIArtifactStore(
-            self.root / "artifacts" / "isi", create_root=create
+            self._filesystem_root / "artifacts" / "isi", create_root=create
         )
         self.mua_artifacts = MUAArtifactStore(
-            self.root / "artifacts" / "mua", create_root=create
+            self._filesystem_root / "artifacts" / "mua", create_root=create
         )
         self.manifest: ProjectManifest | None = None
         self.legacy_project = False
         self.source_identity_status = "missing"
-        if create and not self.manifest_path.exists() and root_existed and any(self.root.iterdir()):
+        if create and not self.manifest_path.exists() and root_existed and any(self._filesystem_root.iterdir()):
             self.legacy_project = True
         elif create and not self.manifest_path.exists():
             now = datetime.now(timezone.utc).isoformat()
@@ -222,6 +225,7 @@ class ProjectStore:
             profiles.append(primary)
         if self.profiles_directory.is_dir():
             for path in sorted(self.profiles_directory.glob("*.json")):
+                path = windows_long_path(path)
                 profiles.append(
                     DatasetProfile.model_validate_json(path.read_text(encoding="utf-8"))
                 )
@@ -267,7 +271,7 @@ class ProjectStore:
             raise ValueError(f"Execution {record.execution_id} is already stored in this project.")
         history.append(record.to_snapshot())
         serialized = json.dumps(history, indent=2, ensure_ascii=False, allow_nan=False)
-        temporary = self.root / f".execution-history-{uuid4()}.tmp"
+        temporary = self._filesystem_root / f".execution-history-{uuid4()}.tmp"
         try:
             temporary.write_text(serialized, encoding="utf-8")
             temporary.replace(self.execution_history_path)
@@ -293,14 +297,18 @@ class ProjectStore:
         key = hashlib.sha256(pipeline.pipeline_id.encode("utf-8")).hexdigest()
         directory = self.pipelines_directory / key
         destination = directory / f"revision-{pipeline.revision:06d}.json"
-        if destination.exists():
+        filesystem_directory = windows_long_path(directory.absolute())
+        filesystem_destination = filesystem_directory / destination.name
+        if filesystem_destination.exists():
             raise FileExistsError(
                 f"pipeline revision {pipeline.pipeline_id!r} r{pipeline.revision} already exists."
             )
-        directory.mkdir(parents=True, exist_ok=True)
-        _atomic_json(destination, pipeline.model_dump(mode="json"), prefix="pipeline")
+        filesystem_directory.mkdir(parents=True, exist_ok=True)
+        _atomic_json(
+            filesystem_destination, pipeline.model_dump(mode="json"), prefix="pipeline"
+        )
         self._touch_manifest()
-        return destination
+        return filesystem_destination
 
     def save_pipeline_revision(self, pipeline: object) -> Path:
         """Create and persist the next revision, never replacing an existing one."""
@@ -326,11 +334,12 @@ class ProjectStore:
 
         key = hashlib.sha256(pipeline_id.encode("utf-8")).hexdigest()
         directory = self.pipelines_directory / key
-        if not directory.is_dir():
+        filesystem_directory = windows_long_path(directory.absolute())
+        if not filesystem_directory.is_dir():
             raise FileNotFoundError(f"Saved pipeline {pipeline_id!r} was not found.")
-        candidates = sorted(directory.glob("revision-*.json"))
+        candidates = sorted(filesystem_directory.glob("revision-*.json"))
         if revision is not None:
-            candidates = [directory / f"revision-{revision:06d}.json"]
+            candidates = [filesystem_directory / f"revision-{revision:06d}.json"]
         if not candidates or not candidates[-1].is_file():
             raise FileNotFoundError(
                 f"Saved pipeline revision {revision!r} for {pipeline_id!r} was not found."
@@ -342,9 +351,10 @@ class ProjectStore:
     def list_pipelines(self) -> list[dict[str, Any]]:
         """Return latest validated revisions with explicit damaged-record errors."""
         results: list[dict[str, Any]] = []
-        if not self.pipelines_directory.is_dir():
+        filesystem_directory = windows_long_path(self.pipelines_directory.absolute())
+        if not filesystem_directory.is_dir():
             return results
-        for directory in sorted(self.pipelines_directory.iterdir()):
+        for directory in sorted(filesystem_directory.iterdir()):
             if not directory.is_dir():
                 continue
             files = sorted(directory.glob("revision-*.json"))
@@ -369,7 +379,9 @@ class ProjectStore:
         if not isinstance(run_state, PipelineRunState):
             raise TypeError("run_state must be a PipelineRunState.")
         key = hashlib.sha256(run_state.pipeline_id.encode("utf-8")).hexdigest()
-        directory = self.pipelines_directory / key / "runs"
+        directory = windows_long_path(
+            (self.pipelines_directory / key / "runs").absolute()
+        )
         directory.mkdir(parents=True, exist_ok=True)
         destination = directory / f"{run_state.run_id}.json"
         _atomic_json(destination, run_state.model_dump(mode="json"), prefix="pipeline-run")
@@ -381,9 +393,10 @@ class ProjectStore:
         from ..analysis.pipelines import PipelineRunState
 
         results: list[dict[str, Any]] = []
-        if not self.pipelines_directory.is_dir():
+        filesystem_directory = windows_long_path(self.pipelines_directory.absolute())
+        if not filesystem_directory.is_dir():
             return results
-        for directory in self.pipelines_directory.glob("*/runs/*.json"):
+        for directory in filesystem_directory.glob("*/runs/*.json"):
             try:
                 state = PipelineRunState.model_validate_json(
                     directory.read_text(encoding="utf-8"), strict=True
