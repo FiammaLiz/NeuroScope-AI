@@ -11,7 +11,7 @@ from typing import ClassVar
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from neuroscope.analysis.contracts import (
@@ -21,6 +21,7 @@ from neuroscope.analysis.contracts import (
 )
 from neuroscope.analysis.operations import OperationRunner
 from neuroscope.assistant.contracts import AssistantToolCall, ProviderResponse
+from neuroscope.assistant.ollama_provider import OllamaServiceStatus
 from neuroscope.assistant.profiles import (
     DEFAULT_PROFILE_ID,
     GENERAL_BIOLOGICAL_SIGNALS_ID,
@@ -188,6 +189,14 @@ def test_chat_runs_off_gui_thread_and_proposal_requires_trusted_researcher_appro
 def test_provider_failure_can_be_retried_and_offline_mode_sends_nothing(
     app, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(
+        main_window_module,
+        "QSettings",
+        lambda *_: QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat),
+    )
+    for key in tuple(os.environ):
+        if key.startswith(("NEUROSCOPE_OPENAI_", "NEUROSCOPE_OLLAMA_")) or key == "OPENAI_API_KEY":
+            monkeypatch.delenv(key)
     window = MainWindow()
     provider = FakeProvider(
         [ProviderTimeout("timeout"), ProviderResponse(content="Retry succeeded.")]
@@ -205,6 +214,8 @@ def test_provider_failure_can_be_retried_and_offline_mode_sends_nothing(
     app.processEvents()
 
     offline = MainWindow()
+    offline.assistant_provider_box.setCurrentIndex(offline.assistant_provider_box.findData("openai"))
+    assert offline._assistant_provider_kind == "openai"
     offline_provider = FakeProvider([], configured=False)
     offline._assistant_provider = offline_provider
     offline._update_assistant_provider_status()
@@ -213,6 +224,33 @@ def test_provider_failure_can_be_retried_and_offline_mode_sends_nothing(
     assert not offline_provider.thread_ids
     assert "Offline" in offline.assistant_status_label.text()
     offline.close()
+    app.processEvents()
+
+
+def test_assistant_status_distinguishes_unconfigured_ready_and_error(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        main_window_module,
+        "QSettings",
+        lambda *_: QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat),
+    )
+    for key in tuple(os.environ):
+        if key.startswith(("NEUROSCOPE_OPENAI_", "NEUROSCOPE_OLLAMA_")) or key == "OPENAI_API_KEY":
+            monkeypatch.delenv(key)
+    window = MainWindow()
+    window.assistant_provider_box.setCurrentIndex(window.assistant_provider_box.findData("ollama"))
+    assert "select an installed" in window.assistant_status_label.text()
+    window._ollama_status = OllamaServiceStatus("ready", message="Connected")
+    window._update_assistant_provider_status()
+    assert "ready" in window.assistant_status_label.text()
+    window._ollama_status = OllamaServiceStatus("unavailable", message="Connection failed")
+    window._update_assistant_provider_status()
+    assert "unavailable" in window.assistant_status_label.text()
+    assert "Connection failed" in window.assistant_status_label.text()
+    window.assistant_provider_box.setCurrentIndex(window.assistant_provider_box.findData("openai"))
+    window._assistant_provider = FakeProvider([], configured=False)
+    window._update_assistant_provider_status()
+    assert "Offline" in window.assistant_status_label.text()
+    window.close()
     app.processEvents()
 
 

@@ -1378,6 +1378,7 @@ def test_mua_overlay(
     assert output.mua_units == "s^-1"
     assert output.sample_interval.start == 0
     assert output.sample_interval.stop == 100
+    assert window.analysis_state_label.text() == "calcMUA completed"
     assert len(window.mua_figure.axes) == 2
     assert window.mua_figure.axes[0].lines[0].get_label() == "Source signal"
     assert window.mua_figure.axes[1].lines[0].get_label() == "calcMUA trace"
@@ -1387,10 +1388,29 @@ def test_mua_overlay(
         assert artifact.spike_sample_indices.tolist() == [30]
 
     execution_count = len(window._execution_records)
-    window._on_mua_plot_click(type("MouseEvent", (), {"xdata": 0.03})())
-    assert window.navigation_state.visible_window.start <= 30
-    assert window.navigation_state.visible_window.stop > 30
-    assert window.workspace_tabs.currentIndex() == 0
+    raw, mua = window.mua_figure.axes
+    assert raw.get_shared_x_axes().joined(raw, mua)
+    assert not raw.get_shared_y_axes().joined(raw, mua)
+    assert raw.lines[1].get_xdata().tolist() == [0.03]
+    assert raw.lines[1].get_ydata().tolist() == [2.0]
+    raw.set_xlim(0.02, 0.04)
+    assert mua.get_xlim() == pytest.approx((0.02, 0.04))
+    assert window._mua_plot_limits[0] == pytest.approx((0.02, 0.04))
+    window._mua_view_timer.stop()
+    window._reload_mua_plot_window()
+    deadline = time.monotonic() + 8
+    while window._mua_artifact_view["window"][1] == 100 and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    assert window._mua_artifact_view["window"][0] <= 30
+    assert window._mua_artifact_view["window"][1] < 100
+    window.mua_sync_x.setChecked(False)
+    raw, mua = window.mua_figure.axes
+    assert not raw.get_shared_x_axes().joined(raw, mua)
+    raw.set_xlim(0.025, 0.035)
+    assert mua.get_xlim() != pytest.approx(raw.get_xlim())
+    window._reset_mua_plot()
+    _wait_for_view(window, app, "mua")
     assert len(window._execution_records) == execution_count
 
 
@@ -1437,6 +1457,17 @@ def test_mua_batch(window, tmp_path, monkeypatch, app):
     assert len(batch_refs) == 1
     assert window.mua_display_results.count() == 2
     assert window.mua_average_inputs.count() == 2
+    assert window.mua_view_channel.count() == 3
+    window.mua_view_channel.setCurrentIndex(1)
+    _wait_for_view(window, app, "mua")
+    assert window._current_mua_record.output.source_channel in (0, 1)
+    assert len(window.mua_figure.axes) == 2
+    first_channel = window._current_mua_record.output.source_channel
+    window.mua_view_channel.setCurrentIndex(2)
+    _wait_for_view(window, app, "mua")
+    assert window._current_mua_record.output.source_channel != first_channel
+    window.mua_view_channel.setCurrentIndex(0)  # Explicit all-traces overview.
+    _wait_for_view(window, app, "mua")
     assert len(window._mua_selection_views) == 2
     assert len(window.mua_figure.axes[0].lines) == 2
 
@@ -1555,4 +1586,140 @@ def test_pipeline_gui_can_create_save_and_reopen_without_running_operations(
     window._open_saved_pipeline()
     assert "did not execute" in window.pipeline_status.toPlainText()
     assert window._pipeline_run_state is None
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_manual_mua_direct_calculation_and_average(
+    window, tmp_path, app, monkeypatch, persistent
+):
+    assert not window.prepare_mua_button.isEnabled()
+    assert "Load a dataset" in window.mua_validation_label.text()
+    t = np.arange(160)
+    values = np.column_stack((np.where(t % 16 == 8, -2.0, 0.1),
+                              np.where(t % 20 == 10, -3.0, 0.2)))
+    _install_dataset(window, values, tmp_path, fs=1000, channel_axis=1,
+                     units="mV", filtering_description="synthetic fixture")
+    if persistent:
+        _select_project(window, tmp_path / "project")
+    assert not window.prepare_mua_button.isEnabled()
+    assert "Select at least one channel" in window.mua_validation_label.text()
+    window._select_mua_channels(True)
+    assert window.prepare_mua_button.isEnabled()
+    window.mua_bandwidth.setText("0,004")
+    assert window.prepare_mua_button.isEnabled()
+    window.mua_bandwidth.setText("nan")
+    assert not window.prepare_mua_button.isEnabled()
+    window.mua_bandwidth.setText("0,004")
+    assert window.prepare_mua_button.isEnabled()
+    window.mua_stdmin.setText("-1")
+    dismissed = []
+    monkeypatch.setattr(window._assistant_tools, "dismiss_proposal", dismissed.append)
+    window._assistant_approval_proposal_id = "pending-ai-proposal"
+    monkeypatch.setattr(main_window_module.QMessageBox, "question",
+                        lambda *a, **k: pytest.fail("manual MUA must not request approval"))
+    window.prepare_mua_button.click()
+    _wait_for_worker(window, app)
+    _wait_for_view(window, app, "mua")
+    assert dismissed == ["pending-ai-proposal"]
+    records = [r for r in window._mua_records.values() if r.operation_id == "neuroscope.mua.calc-mua"]
+    assert len(records) == 2
+    assert all(r.status.value == "succeeded" and
+               r.provenance.approved_by == "researcher_manual_action" for r in records)
+    assert all(r.output.bandwidth_s == 0.004 for r in records)
+    assert window._mua_artifact_view is not None
+    assert window.mua_view_channel.count() == 3
+    window.mua_results_group.setChecked(True)
+    for i in range(window.mua_average_inputs.count()):
+        window.mua_average_inputs.item(i).setCheckState(Qt.Checked)
+    assert window.prepare_mua_average_button.isEnabled(), (
+        window.analysis_state_label.text(), window.mua_average_inputs.count()
+    )
+    window.prepare_mua_average_button.click()
+    _wait_for_worker(window, app)
+    _wait_for_view(window, app, "mua")
+    averages = [r for r in window._mua_records.values()
+                if r.operation_id == "neuroscope.mua.average-traces"]
+    assert len(averages) == 1 and averages[0].status.value == "succeeded", (
+        window.operation_review.toPlainText(), window.analysis_state_label.text()
+    )
+    assert averages[0].provenance.approved_by == "researcher_manual_action"
+    from neuroscope.ui.mua_export import export_mua_csv
+
+    path = tmp_path / "traces.csv"
+    export_mua_csv(path, window.store.mua_artifacts, window._selected_mua_display_entries())
+    assert "original_sample_index" in path.read_text(encoding="utf-8").splitlines()[0]
+    with pytest.raises(FileExistsError):
+        export_mua_csv(path, window.store.mua_artifacts, window._selected_mua_display_entries())
+
+
+def test_mua_explains_unconfirmed_metadata(window, tmp_path):
+    _install_dataset(window, np.zeros(50), tmp_path)
+    window._select_mua_channels(True)
+    assert not window.prepare_mua_button.isEnabled()
+    assert "sampling rate" in window.mua_validation_label.text()
+    window.set_confirmed_sampling_rate(1000)
+    assert window.prepare_mua_button.isEnabled()
+
+
+def test_mua_demo_recording_quick_session(window, app, monkeypatch):
+    path = Path(__file__).parents[1] / "examples" / "synthetic_neural_recording" / "demo_recording.mat"
+    prepared = prepare_dataset(
+        path, select_mat_variable=lambda _: "channel_neural_data", confirm_channel_axis=lambda _: 0
+    )
+    assert prepared is not None
+    window._commit_dataset(prepared)
+    monkeypatch.setattr(main_window_module.QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    window._confirm_mua_signal_kind()
+    window.set_confirmed_sampling_rate(30000)
+    window._set_scientific_selection(analysis_interval=SampleWindow(1000, 3000))
+    window._set_mua_channels({0})
+    assert window.prepare_mua_button.isEnabled(), window.mua_validation_label.text()
+    monkeypatch.setattr(main_window_module.QMessageBox, "question",
+                        lambda *a, **k: pytest.fail("manual calculation must not ask again"))
+    window.prepare_mua_button.click()
+    _wait_for_worker(window, app)
+    _wait_for_view(window, app, "mua")
+    records = list(window._mua_records.values())
+    assert len(records) == 1 and records[0].status.value == "succeeded"
+    assert records[0].output.sample_interval.start == 1000
+    assert records[0].output.sampling_rate_hz == 30000
+
+
+def test_metadata_edit_invalidates_previews_without_rewriting_detection(
+    window, tmp_path, app, monkeypatch
+):
+    values = np.zeros(100)
+    values[30] = -5
+    _install_dataset(window, values, tmp_path, fs=1000, units="uV")
+    window.prepare_button.click()
+    _wait_for_worker(window, app)
+    record = window._latest_detection_for_channel(0)
+    assert record is not None
+    snapshot = record.to_snapshot()
+
+    def edit(wizard):
+        wizard.table.cellWidget(0, 5).setText("2000")
+        wizard.confirmations[0].setChecked(True)
+        wizard.accept()
+        return wizard.result()
+
+    monkeypatch.setattr(main_window_module.DatasetSetupWizard, "exec", edit)
+    window.edit_active_metadata()
+    assert window.active_dataset.exploration.summary.metadata["sampling_rate_hz"].value == 2000
+    assert window._latest_detection_for_channel(0) is None
+    assert record.to_snapshot() == snapshot
+
+
+def test_mua_canvas_resizes_without_horizontal_scrolling(window, app):
+    window.workspace_tabs.setCurrentIndex(3)
+    window.resize(1000, 700)
+    window.show()
+    app.processEvents()
+    narrow = window.mua_canvas.width()
+    window.mua_display_label.setText("Long metadata description " * 50)
+    window.resize(1500, 850)
+    app.processEvents()
+    assert window.mua_canvas.width() > narrow
+    assert window.workspace_tabs.widget(3).horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+    assert window.mua_display_label.minimumWidth() == 0
 

@@ -37,16 +37,19 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QTextEdit,
+    QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
+from .._filesystem import windows_long_path
 from ..analysis.contracts import (
     DataReference,
     MetadataSnapshot,
@@ -140,6 +143,12 @@ from ..dataset_loading import (
     prepare_dataset,
 )
 from ..exploration import DatasetExploration, MetadataStatus, SampleWindow
+from ..mat_setup import (
+    MatVariable,
+    VariableSetup,
+    apply_variable_setup,
+    discover_mat_variables,
+)
 from ..memory.project_store import ProjectStore
 from ..mua_artifacts import MUAArtifactStore
 from ..navigation import NavigationState
@@ -149,7 +158,9 @@ from ..rendering import (
     render_exploration_signal,
     sample_index_from_coordinate,
 )
+from .dataset_setup import DatasetSetupWizard
 from .interactive_preview import isi_preview, mua_preview, waveform_preview
+from .mua_export import export_mua_csv
 from .scientific_selection import ScientificSelectionState
 
 
@@ -482,6 +493,7 @@ def _read_mua_view(
     exploration: DatasetExploration | None,
     channel_index: int,
     maximum_points: int,
+    window: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     """Read a bounded MUA trace view and matching source-signal envelope."""
     with MUAArtifactStore(artifact_root).open(artifact_reference) as artifact:
@@ -489,26 +501,32 @@ def _read_mua_view(
         interval = manifest["sample_interval"]
         start = int(interval["start"])
         stop = int(interval["stop"])
-        trace = artifact.mua
+        left, right = (start, stop) if window is None else (
+            max(start, window[0]), min(stop, window[1])
+        )
+        if right <= left:
+            raise ValueError("The requested view does not intersect the MUA interval.")
+        trace = artifact.mua[left - start:right - start]
         bucket_width = max(1, (trace.size + maximum_points - 1) // maximum_points)
         trace_indices: list[int] = []
         trace_values: list[float] = []
         for bucket_start in range(0, trace.size, bucket_width):
             bucket_stop = min(bucket_start + bucket_width, trace.size)
-            block = trace[bucket_start:bucket_stop]
-            finite_offsets = np.flatnonzero(np.isfinite(block))
-            if not finite_offsets.size:
-                continue
-            finite_values = block[finite_offsets]
-            extrema = sorted(
-                {
-                    int(finite_offsets[int(np.argmin(finite_values))]),
-                    int(finite_offsets[int(np.argmax(finite_values))]),
-                }
-            )
-            for offset in extrema:
-                trace_indices.append(start + bucket_start + offset)
-                trace_values.append(float(block[offset]))
+            extrema = []
+            for block_start in range(bucket_start, bucket_stop, 65536):
+                block = trace[block_start:min(block_start + 65536, bucket_stop)]
+                finite_offsets = np.flatnonzero(np.isfinite(block))
+                if finite_offsets.size:
+                    finite_values = block[finite_offsets]
+                    for pos in (int(np.argmin(finite_values)), int(np.argmax(finite_values))):
+                        offset = int(finite_offsets[pos])
+                        extrema.append((block_start + offset, float(block[offset])))
+            if extrema:
+                low = min(extrema, key=lambda item: item[1])
+                high = max(extrema, key=lambda item: item[1])
+                for index, value in sorted({low, high}):
+                    trace_indices.append(left + index)
+                    trace_values.append(value)
 
         if exploration is None:
             source_indices = np.empty(0, dtype=np.int64)
@@ -517,18 +535,24 @@ def _read_mua_view(
             rendered = render_exploration_signal(
                 exploration,
                 channel_index=channel_index,
-                start_sample=start,
-                stop_sample=stop,
+                start_sample=left,
+                stop_sample=right,
                 pixel_width=maximum_points,
             )
             source_indices = rendered.sample_indices
             source_values = rendered.values
+        spikes = artifact.spike_sample_indices
+        lo, hi = np.searchsorted(spikes, (left, right))
+        stride = max(1, (int(hi - lo) + maximum_points - 1) // maximum_points)
         return {
             "manifest": manifest,
             "trace_sample_indices": np.asarray(trace_indices, dtype=np.int64),
             "trace_values": np.asarray(trace_values, dtype=np.float64),
             "source_sample_indices": source_indices,
             "source_values": source_values,
+            "spike_sample_indices": np.array(spikes[lo:hi:stride], copy=True),
+            "spike_amplitudes": np.array(artifact.spike_amplitudes[lo:hi:stride], copy=True),
+            "window": (left, right),
         }
 
 
@@ -632,6 +656,9 @@ class MainWindow(QMainWindow):
         self._showing_isi_artifact = False
         self._mua_artifact_view: dict[str, object] | None = None
         self._mua_selection_views: list[dict[str, object]] = []
+        self._mua_plot_axes = []
+        self._mua_plot_limits: list[tuple[float, float]] = []
+        self._mua_rendering = False
         self._view_generations = {
             "waveform": 0, "isi": 0, "mua": 0,
             "waveform_preview": 0, "mua_preview": 0, "detector_preview": 0,
@@ -713,6 +740,9 @@ class MainWindow(QMainWindow):
         # Quick sessions use the same project store and approval runner as projects.
         self.store: ProjectStore | None = None
         self._quick_session_root: Path | None = None
+        self._mat_setup_path: Path | None = None
+        self._mat_setup_signature: tuple[int, int] | None = None
+        self._mat_setups: tuple[VariableSetup, ...] = ()
         self._quick_session_dirty = False
         self._sidebar_collapsed = False
         self._assistant_panel_collapsed = True
@@ -726,6 +756,10 @@ class MainWindow(QMainWindow):
         self._mua_preview_timer.setSingleShot(True)
         self._mua_preview_timer.setInterval(220)
         self._mua_preview_timer.timeout.connect(self._start_mua_preview)
+        self._mua_view_timer = QTimer(self)
+        self._mua_view_timer.setSingleShot(True)
+        self._mua_view_timer.setInterval(180)
+        self._mua_view_timer.timeout.connect(self._reload_mua_plot_window)
         self._detector_preview_timer = QTimer(self)
         self._detector_preview_timer.setSingleShot(True)
         self._detector_preview_timer.setInterval(140)
@@ -739,9 +773,15 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         root = QWidget()
         layout = QVBoxLayout(root)
-        top = QHBoxLayout()
+        top = QToolBar("Project controls", self)
+        top.setMovable(False)
         self.load_button = QPushButton("Load dataset")
         self.load_button.clicked.connect(self.load_dataset)
+        self.configured_variables_button = QPushButton("Configured variables…")
+        self.configured_variables_button.setEnabled(False)
+        self.configured_variables_button.clicked.connect(self.open_configured_variable)
+        self.edit_metadata_button = QPushButton("Edit variable metadata…")
+        self.edit_metadata_button.clicked.connect(self.edit_active_metadata)
         self.project_button = QPushButton("Select / create project")
         self.project_button.clicked.connect(self.select_project)
         self.open_project_button = QPushButton("Open project")
@@ -754,14 +794,20 @@ class MainWindow(QMainWindow):
         self.sidebar_toggle_button = QPushButton("Hide controls")
         self.sidebar_toggle_button.clicked.connect(self._toggle_sidebar_panel)
         top.addWidget(self.load_button)
-        top.addWidget(self.project_label, 1)
+        top.addWidget(self.configured_variables_button)
+        top.addWidget(self.edit_metadata_button)
+        self.project_label.setMinimumWidth(100)
+        self.project_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        top.addWidget(self.project_label)
         top.addWidget(self.save_session_button)
         top.addWidget(self.sidebar_toggle_button)
         top.addWidget(self.open_project_button)
         top.addWidget(self.project_button)
-        layout.addLayout(top)
+        layout.addWidget(top)
         project_row = QHBoxLayout()
         project_row.addWidget(QLabel("Project storage:"))
+        self.project_path_label.setMinimumWidth(0)
+        self.project_path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         project_row.addWidget(self.project_path_label, 1)
         layout.addLayout(project_row)
 
@@ -770,6 +816,7 @@ class MainWindow(QMainWindow):
         splitter.setChildrenCollapsible(False)
         left_content = QWidget(); left_layout = QVBoxLayout(left_content)
         left_content.setMinimumWidth(255)
+        left_content.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         left_layout.addWidget(QLabel("Dataset information"))
         sampling_row = QHBoxLayout()
         self.sampling_rate_status_label = QLabel("Sampling rate: unknown")
@@ -1050,53 +1097,99 @@ class MainWindow(QMainWindow):
         ):
             isi_layout.addWidget(widget)
         mua_layout = self.mua_controls_layout
-        mua_layout.addWidget(QLabel("MUAtrace — original calcMUA"))
-        mua_layout.addWidget(QLabel("Channels to calculate (independent per-channel operations)"))
+        channel_actions = QToolBar("Channel selection", self)
+        channel_actions.setMovable(False)
+        channel_actions.addWidget(QLabel("Channels to calculate"))
+        for caption, action in (
+            ("Select all", lambda: self._select_mua_channels(True)),
+            ("Clear", lambda: self._select_mua_channels(False)),
+            ("Use Signal Explorer", self._use_navigation_mua_channels),
+        ):
+            button = QPushButton(caption)
+            button.clicked.connect(action)
+            channel_actions.addWidget(button)
+        mua_layout.addWidget(channel_actions)
         self.mua_calculation_channels = QListWidget()
         self.mua_calculation_channels.setMaximumHeight(95)
         mua_layout.addWidget(self.mua_calculation_channels)
         # Kept as an invisible compatibility selector for existing single-channel UI callers.
         self.mua_channel_box = QComboBox()
         self.mua_channel_box.addItem("Select one source channel", None)
-        self.mua_stdmin = QLineEdit()
+        self.mua_stdmin = QLineEdit("-4")
         self.mua_stdmin.setPlaceholderText("Signed stdmin (required)")
-        self.mua_bandwidth = QLineEdit()
+        self.mua_bandwidth = QLineEdit("0.005")
         self.mua_bandwidth.setPlaceholderText("muawin bandwidth in seconds (required)")
         self.mua_mode_box = QComboBox()
         self.mua_mode_box.addItem("Select output mode", None)
         self.mua_mode_box.addItem("Relative density (rel)", "rel")
         self.mua_mode_box.addItem("Count-scaled density (abs)", "abs")
-        self.mua_num_points = QLineEdit()
+        self.mua_mode_box.setCurrentIndex(1)
+        self.mua_num_points = QLineEdit("10000")
         self.mua_num_points.setPlaceholderText("num_points (required; source grid is explicit)")
-        self.prepare_mua_button = QPushButton("Prepare calcMUA")
-        self.prepare_mua_button.clicked.connect(self.prepare_calc_mua)
-        for widget in (
-            self.mua_stdmin,
-            self.mua_bandwidth,
-            self.mua_mode_box,
-            self.mua_num_points,
-            self.prepare_mua_button,
-        ):
-            mua_layout.addWidget(widget)
-        mua_layout.addWidget(QLabel("Existing MUAtraces to display (visibility only)"))
+        self.prepare_mua_button = QPushButton("Calculate MUA")
+        self.prepare_mua_button.clicked.connect(self.calculate_mua_manually)
+        form = QGridLayout()
+        for row, (label, widget, help_text) in enumerate((
+            ("Signed threshold multiplier (stdmin)", self.mua_stdmin,
+             "Multiplies median absolute amplitude / 0.6745. Negative selects negative peaks."),
+            ("Gaussian KDE bandwidth (s)", self.mua_bandwidth,
+             "Positive kernel bandwidth in seconds; 0.005 s is 5 ms."),
+            ("Density mode", self.mua_mode_box,
+             "Relative density integrates to one; count-scaled density retains event count."),
+            ("Source num_points", self.mua_num_points,
+             "Positive integer retained for source provenance; output uses the selected sample grid."),
+        )):
+            field_label = QLabel(label)
+            field_label.setWordWrap(True)
+            field_label.setMinimumWidth(0)
+            field_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            field_label.setToolTip(help_text)
+            widget.setToolTip(help_text)
+            widget.setMinimumWidth(0)
+            widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            form.addWidget(field_label, row, 0)
+            form.addWidget(widget, row, 1)
+        form.setColumnStretch(0, 1)
+        form.setColumnStretch(1, 1)
+        mua_layout.addLayout(form)
+        actions = QToolBar("Calculate MUA", self)
+        actions.setMovable(False)
+        actions.addWidget(self.prepare_mua_button)
+        rate_button = QPushButton("Confirm sampling rate…")
+        rate_button.clicked.connect(self._confirm_sampling_rate_from_ui)
+        actions.addWidget(rate_button)
+        kind_button = QPushButton("Confirm raw voltage…")
+        kind_button.clicked.connect(self._confirm_mua_signal_kind)
+        actions.addWidget(kind_button)
+        mua_layout.addWidget(actions)
+        self.mua_validation_label = QLabel()
+        self.mua_validation_label.setWordWrap(True)
+        mua_layout.addWidget(self.mua_validation_label)
+        self.mua_results_group = QGroupBox("Choose visible traces and averaging inputs")
+        self.mua_results_group.setCheckable(True)
+        self.mua_results_group.setChecked(False)
+        result_controls = QWidget()
+        result_layout = QGridLayout(result_controls)
+        result_layout.addWidget(QLabel("Display only"), 0, 0)
+        result_layout.addWidget(QLabel("Average these traces"), 0, 1)
         self.mua_display_results = QListWidget()
         self.mua_display_results.setMaximumHeight(105)
-        mua_layout.addWidget(self.mua_display_results)
-        mua_layout.addWidget(QLabel("MUAtraces to average (explicit scientific inputs)"))
+        result_layout.addWidget(self.mua_display_results, 1, 0)
         self.mua_average_inputs = QListWidget()
         self.mua_average_inputs.setMaximumHeight(105)
-        mua_layout.addWidget(self.mua_average_inputs)
-        self.prepare_mua_average_button = QPushButton("Prepare Average")
-        self.prepare_mua_average_button.clicked.connect(self.prepare_mua_average)
-        mua_layout.addWidget(self.prepare_mua_average_button)
+        result_layout.addWidget(self.mua_average_inputs, 1, 1)
+        self.prepare_mua_average_button = QPushButton("Calculate Average")
+        self.prepare_mua_average_button.clicked.connect(self.calculate_mua_average_manually)
+        result_layout.addWidget(self.prepare_mua_average_button, 2, 1)
+        QVBoxLayout(self.mua_results_group).addWidget(result_controls)
+        result_controls.setVisible(False)
+        self.mua_results_group.toggled.connect(result_controls.setVisible)
+        mua_layout.addWidget(self.mua_results_group)
         self.mua_follow_selection_check = QCheckBox("Use selected Signal Explorer channels and interval")
         self.mua_follow_selection_check.setChecked(True)
         self.mua_preview_check = QCheckBox("Interactive calcMUA preview for selected interval")
-        self.mua_preview_check.setChecked(True)
+        self.mua_preview_check.setChecked(False)
         self.mua_preview_status = QLabel("Select a temporal interval to preview calcMUA.")
-        mua_layout.addWidget(self.mua_follow_selection_check)
-        mua_layout.addWidget(self.mua_preview_check)
-        mua_layout.addWidget(self.mua_preview_status)
         for label, page in (
             ("Detections", self.detector_controls_page),
             ("Waveforms", self.workspace_control_placeholders["Waveforms"]),
@@ -1151,6 +1244,8 @@ class MainWindow(QMainWindow):
         self.noise_override.textChanged.connect(self._schedule_detector_preview)
 
         right = QWidget(); right_layout = QVBoxLayout(right)
+        right.setMinimumWidth(0)
+        right.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         right_layout.setContentsMargins(0, 0, 0, 0)
         review_header = QHBoxLayout()
         review_header.addWidget(self.analysis_state_label, 1)
@@ -1170,7 +1265,9 @@ class MainWindow(QMainWindow):
             """Keep dense analysis pages usable in narrow desktop windows."""
             scroll_page = QScrollArea()
             scroll_page.setWidgetResizable(True)
-            scroll_page.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            scroll_page.setHorizontalScrollBarPolicy(
+                Qt.ScrollBarAlwaysOff if title == "MUAtrace" else Qt.ScrollBarAsNeeded
+            )
             scroll_page.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             scroll_page.setWidget(page)
             self.workspace_tabs.addTab(scroll_page, title)
@@ -1324,16 +1421,20 @@ class MainWindow(QMainWindow):
         self.isi_interval_table.setVisible(False)
         add_scrollable_workspace_page(isi_page, "ISIs")
         mua_page = QWidget(); mua_layout = QVBoxLayout(mua_page)
+        mua_page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         mua_layout.addWidget(self.mua_controls_page)
         self.mua_display_label = QLabel("No calcMUA result selected.")
+        self.mua_display_label.setWordWrap(True)
+        self.mua_display_label.setMinimumWidth(0)
+        self.mua_display_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         mua_layout.addWidget(self.mua_display_label)
         self.mua_preview_figure = Figure(figsize=(7, 2.6))
         self.mua_preview_canvas = FigureCanvasQTAgg(self.mua_preview_figure)
         self.mua_preview_canvas.mpl_connect("button_press_event", self._on_mua_preview_click)
         self.mua_preview_canvas.mpl_connect("draw_event", self._sync_mua_preview_navigation_limits)
-        mua_layout.addWidget(self.mua_preview_canvas)
-        mua_toolbar = QHBoxLayout()
-        mua_toolbar.addWidget(QLabel("Trace layout"))
+        self.mua_preview_canvas.hide()
+        mua_toolbar = QToolBar("MUAtrace controls", self)
+        mua_toolbar.setMovable(False)
         self.mua_layout_box = QComboBox()
         self.mua_layout_box.addItem("Overlay", "overlay")
         self.mua_layout_box.addItem("Separate panels", "separate")
@@ -1342,11 +1443,49 @@ class MainWindow(QMainWindow):
         self.mua_provenance_button = QPushButton("Inspect provenance")
         self.mua_provenance_button.clicked.connect(self._inspect_mua_provenance)
         mua_toolbar.addWidget(self.mua_provenance_button)
-        mua_layout.addLayout(mua_toolbar)
+        self.mua_save_button = QPushButton("Save session as project…")
+        self.mua_save_button.clicked.connect(self.save_quick_session_as_project)
+        mua_toolbar.addWidget(self.mua_save_button)
+        self.mua_csv_button = QPushButton("Export CSV…")
+        self.mua_csv_button.clicked.connect(self._export_mua_csv)
+        mua_toolbar.addWidget(self.mua_csv_button)
+        self.mua_figure_export_button = QPushButton("Export figure…")
+        self.mua_figure_export_button.clicked.connect(self._export_mua_figure)
+        mua_toolbar.addWidget(self.mua_figure_export_button)
+        # Keep long provenance and identifiers out of the canvas size hints.
+        self.mua_view_channel = QComboBox()
+        self.mua_view_channel.setMinimumWidth(100)
+        self.mua_view_channel.setMaximumWidth(240)
+        self.mua_view_channel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.mua_view_channel.addItem("All visible traces", None)
+        self.mua_view_channel.currentIndexChanged.connect(self._on_mua_view_channel_changed)
+        mua_toolbar.addWidget(self.mua_view_channel)
+        mua_layout.addWidget(mua_toolbar)
+        view_options = QToolBar("Plot options", self)
+        view_options.setMovable(False)
+        self.mua_sync_x = QCheckBox("Synchronize time axes")
+        self.mua_sync_x.setChecked(True)
+        self.mua_sync_x.toggled.connect(self._refresh_mua_pair)
+        self.mua_show_spikes = QCheckBox("calcMUA events")
+        self.mua_show_spikes.setChecked(True)
+        self.mua_show_spikes.toggled.connect(self._refresh_mua_pair)
+        self.mua_show_threshold = QCheckBox("Threshold")
+        self.mua_show_threshold.setChecked(True)
+        self.mua_show_threshold.toggled.connect(self._refresh_mua_pair)
+        for control in (self.mua_sync_x, self.mua_show_spikes, self.mua_show_threshold):
+            view_options.addWidget(control)
+        mua_layout.addWidget(view_options)
         self.mua_figure = Figure(figsize=(7, 4))
         self.mua_canvas = FigureCanvasQTAgg(self.mua_figure)
+        self.mua_canvas.setMinimumSize(0, 260)
+        self.mua_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.mua_navigation_toolbar = _FullRecordingToolbar(
+            self.mua_canvas, self, self._reset_mua_plot
+        )
+        self.mua_navigation_toolbar.addAction("Zoom in", lambda: self._scale_mua_plot(0.5))
+        self.mua_navigation_toolbar.addAction("Zoom out", lambda: self._scale_mua_plot(2.0))
+        mua_layout.addWidget(self.mua_navigation_toolbar)
         self.mua_canvas.mpl_connect("button_press_event", self._on_mua_plot_click)
-        self.mua_canvas.mpl_connect("draw_event", self._sync_mua_navigation_limits)
         mua_layout.addWidget(self.mua_canvas, 1)
         add_scrollable_workspace_page(mua_page, "MUAtrace")
 
@@ -2452,11 +2591,11 @@ class MainWindow(QMainWindow):
                 tempfile.mkdtemp(prefix="neuroscope-save-stage-", dir=parent)
             )
             staged = staging_parent / name
-            shutil.copytree(source, staged)
+            shutil.copytree(windows_long_path(source), windows_long_path(staged))
             candidate = ProjectStore.open_existing(staged)
             candidate.restore_execution_records(self.operation_registry)
             candidate.discover_artifacts()
-            staged.rename(target)
+            windows_long_path(staged).rename(windows_long_path(target))
             candidate = ProjectStore.open_existing(target)
         except (OSError, TypeError, ValueError) as exc:
             if staging_parent is not None:
@@ -2489,6 +2628,32 @@ class MainWindow(QMainWindow):
             "Supported data (*.npy *.mat *.csv *.txt)")
         if not filename: return
         path = Path(filename)
+        if path.suffix.lower() == ".mat":
+            try:
+                variables = discover_mat_variables(path)
+                if not variables:
+                    raise ValueError("No supported 1D or 2D numeric MATLAB variables were found.")
+                wizard = DatasetSetupWizard(variables, self, profiles=self._saved_mat_profiles(path))
+                if wizard.exec() != QDialog.Accepted:
+                    return
+                if self._mat_setups and QMessageBox.question(
+                    self, "Replace configured variables",
+                    "Replace the previous session's configured variable list?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) != QMessageBox.Yes:
+                    return
+                setups = wizard.configurations
+                selected = next(item for item in setups if item.variable.name == wizard.open_name)
+                stat = path.stat()
+                self._open_mat_setup(path, selected)
+            except (OSError, ValueError) as exc:
+                QMessageBox.critical(self, "Could not load dataset", str(exc))
+                return
+            self._mat_setup_path = path
+            self._mat_setup_signature = (stat.st_size, stat.st_mtime_ns)
+            self._mat_setups = setups
+            self.configured_variables_button.setEnabled(True)
+            return
         delimiter = None
         if path.suffix.lower() == ".txt":
             delimiter, ok = QInputDialog.getText(self, "Text delimiter", "Enter delimiter (\\t for tab):", text="\\t")
@@ -2498,18 +2663,181 @@ class MainWindow(QMainWindow):
             prepared = prepare_dataset(
                 path,
                 delimiter=delimiter,
-                select_mat_variable=self._select_mat_variable,
                 confirm_channel_axis=self._confirm_channel_axis,
             )
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Could not load dataset", str(exc)); return
         if prepared is None:
             return
-        prepared = self._confirm_raw_voltage_if_requested(prepared)
         prepared = self._resolve_project_source(prepared)
         if prepared is None:
             return
+        prepared = self._confirm_raw_voltage_if_requested(prepared)
         self._commit_dataset(prepared)
+
+    def _open_mat_setup(self, path: Path, setup: VariableSetup) -> None:
+        """Open one configured variable through the existing transactional loader."""
+        current = next((item for item in discover_mat_variables(path)
+                        if item.name == setup.variable.name), None)
+        if current is None or current.shape != setup.variable.shape or current.dtype != setup.variable.dtype:
+            raise ValueError("The MAT variable changed. Run Dataset Setup Wizard again.")
+        prepared = prepare_dataset(
+            path, variable_name=setup.variable.name,
+            confirm_channel_axis=lambda _shape: setup.channel_axis,
+        )
+        if prepared is None:
+            return
+        try:
+            saved = self._saved_mat_profiles(path).get(setup.variable.name)
+            prepared = apply_variable_setup(prepared, setup, existing_profile=saved)
+            # The researcher explicitly selected another variable in the active
+            # MAT file. Keep its variable-specific identity in this session.
+            same_open_mat = (
+                self.active_dataset is not None
+                and self.active_dataset.profile.dataset_path is not None
+                and self.active_dataset.path.resolve() == path.resolve()
+            )
+            if not same_open_mat and saved is None:
+                prepared = self._resolve_project_source(prepared)
+        except Exception:
+            prepared.close()
+            raise
+        if prepared is not None:
+            self._commit_dataset(prepared)
+
+    def _saved_mat_profiles(self, path: Path) -> dict:
+        """Reuse variable metadata only for the same verified source or active session."""
+        if self.store is None:
+            return {}
+        try:
+            path = path.resolve()
+            profiles = [p for p in self.store.load_profiles()
+                        if p.dataset_path and Path(p.source_path).resolve() == path]
+            if not profiles:
+                return {}
+            same_session = (
+                self._mat_setup_path is not None and self._mat_setup_path.resolve() == path
+                and self._mat_setup_signature == (path.stat().st_size, path.stat().st_mtime_ns)
+            )
+            primary = self.store.load_profile()
+            check = self.store.source_match(primary) if primary and Path(primary.source_path).resolve() == path else {}
+            if not same_session and not (
+                check.get("matches") and check.get("same_path") and not check.get("mtime_changed")
+            ):
+                return {}
+            result = {p.dataset_path: p for p in sorted(profiles, key=lambda p: p.created_at)}
+            if self.active_dataset is not None and self.active_dataset.path.resolve() == path:
+                current = self.active_dataset.profile
+                if current.dataset_path:
+                    result[current.dataset_path] = current
+            return result
+        except (OSError, ValueError):
+            return {}
+
+    def edit_active_metadata(self) -> None:
+        """Edit the active variable explicitly; historical results keep their snapshots."""
+        if self.active_dataset is None:
+            return
+        if self._execution_in_flight or any(thread.isRunning() for thread, _ in self._view_workers):
+            QMessageBox.warning(self, "Metadata busy", "Wait for active analysis and previews to finish.")
+            return
+        current = self.active_dataset
+        profile = current.profile
+        variable = (
+            next((v for v in discover_mat_variables(current.path) if v.name == profile.dataset_path), None)
+            if profile.dataset_path else None
+        )
+        if variable is None:
+            variable = MatVariable(profile.name, tuple(profile.shape), profile.dtype, {})
+        wizard = DatasetSetupWizard((variable,), self, profiles={variable.name: profile})
+        if wizard.exec() != QDialog.Accepted:
+            return
+        setup = wizard.configurations[0]
+        if profile.dataset_path:
+            try:
+                self._open_mat_setup(current.path, setup)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Metadata could not be updated", str(exc))
+                return
+            self._mat_setup_path = current.path
+            stat = current.path.stat()
+            self._mat_setup_signature = (stat.st_size, stat.st_mtime_ns)
+            self._mat_setups = tuple(
+                setup if item.variable.name == setup.variable.name else item for item in self._mat_setups
+            ) or (setup,)
+            self.configured_variables_button.setEnabled(True)
+        else:
+            if setup.channel_axis != profile.metadata.channel_axis:
+                QMessageBox.warning(self, "Orientation unchanged", "Reload this file to change its channel orientation.")
+                return
+            updated = apply_variable_setup(current, setup, existing_profile=profile).profile
+            updated = updated.model_copy(update={"dataset_path": profile.dataset_path})
+            current.exploration.update_profile(updated)
+            self.active_dataset = replace(current, profile=updated)
+            if self.store:
+                self.store.save_profile(updated)
+        self._invalidate_metadata_views()
+
+    def _invalidate_metadata_views(self) -> None:
+        self._invalidate_prepared("dataset metadata changed")
+        for name in ("detector_preview", "waveform_preview", "mua_preview", "isi", "waveform", "mua"):
+            self._view_generations[name] += 1
+        self._detector_preview_timer.stop()
+        self._waveform_preview_timer.stop()
+        self._mua_preview_timer.stop()
+        self._mua_view_timer.stop()
+        self._detector_preview_data = None
+        self._waveform_preview_data = None
+        self._mua_preview_data = None
+        self._result_stale = bool(self._current_record)
+        if self._current_mua_record and not self._record_metadata_matches(self._current_mua_record):
+            self.mua_display_label.setText(
+                "Historical MUA result retained with its original metadata. Recalculate for the edited configuration."
+            )
+        self._render_cache.clear()
+        self._render_windows.clear()
+        self._render_cache_key = None
+        self._rendered_visible_window = None
+        self._refresh_threshold_artists()
+        if self.active_dataset:
+            self.profile_view.setPlainText(metadata_panel_text(self.active_dataset))
+        self._refresh_sampling_rate_status()
+        self._redraw_navigation_view()
+        self._update_action_state()
+
+    def open_configured_variable(self) -> None:
+        """Open any selected variable without losing the other session settings."""
+        if self._mat_setup_path is None or not self._mat_setups:
+            return
+        try:
+            stat = self._mat_setup_path.stat()
+            if self._mat_setup_signature != (stat.st_size, stat.st_mtime_ns):
+                raise ValueError("The MAT file changed. Run Dataset Setup Wizard again.")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Configured variables unavailable", str(exc))
+            return
+        names = [item.variable.name for item in self._mat_setups]
+        name, accepted = QInputDialog.getItem(
+            self, "Configured MATLAB variables", "Open one configured variable:", names, 0, False
+        )
+        if not accepted:
+            return
+        try:
+            setup = next(item for item in self._mat_setups if item.variable.name == name)
+            saved = self._saved_mat_profiles(self._mat_setup_path).get(name)
+            if saved is not None:
+                meta = saved.metadata
+                populated = [field for field in ("signal_kind", "sampling_rate_hz", "units", "filtering_description")
+                             if getattr(meta, field) is not None]
+                setup = replace(
+                    setup, signal_kind=meta.signal_kind, sampling_rate_hz=meta.sampling_rate_hz,
+                    channel_axis=meta.channel_axis, units=meta.units,
+                    filtering_description=meta.filtering_description,
+                    confirmed=bool(populated) and all(field in saved.confirmed_fields for field in populated),
+                )
+            self._open_mat_setup(self._mat_setup_path, setup)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Could not load dataset", str(exc))
 
     def _resolve_project_source(self, prepared: PreparedDataset) -> PreparedDataset | None:
         """Require an explicit choice before reusing a saved source identity."""
@@ -2679,20 +3007,10 @@ class MainWindow(QMainWindow):
                     self, "Rate confirmed for this session", f"The value is active for this session but could not be saved to the project: {exc}"
                 )
         self._invalidate_prepared("sampling-rate metadata changed")
-        self._render_cache.clear()
-        self._render_cache_key = None
-        self._rendered_visible_window = None
-        self._redraw_navigation_view()
+        self._invalidate_metadata_views()
         self._schedule_waveform_preview()
         self._schedule_isi_preview()
-
-    def _select_mat_variable(self, message: str) -> str | None:
-        variable_name, accepted = QInputDialog.getText(
-            self,
-            "Select MATLAB variable",
-            f"{message}\nEnter the variable name to load:",
-        )
-        return variable_name if accepted else None
+        self._update_action_state()
 
     def _confirm_channel_axis(self, shape: tuple[int, ...]) -> int | None:
         choice, accepted = QInputDialog.getItem(
@@ -2962,6 +3280,7 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(has_dataset and not running)
         self.load_button.setEnabled(not running)
         self.project_button.setEnabled(not running)
+        self.edit_metadata_button.setEnabled(has_dataset and not running)
         self.prepare_button.setEnabled(has_dataset and not running)
         self.prepare_waveforms_button.setEnabled(
             has_dataset and self.store is not None
@@ -2971,18 +3290,15 @@ class MainWindow(QMainWindow):
             has_dataset and self.store is not None
             and self.isi_source_box.currentData() is not None and not running
         )
-        self.prepare_mua_button.setEnabled(
-            has_dataset
-            and self.store is not None
-            and (
-                any(
-                    self.mua_calculation_channels.item(i).checkState() == Qt.Checked
-                    for i in range(self.mua_calculation_channels.count())
-                )
-                or self.mua_channel_box.currentData() is not None
-            )
-            and not running
+        mua_error = self._mua_validation_error()
+        self.prepare_mua_button.setEnabled(mua_error is None and not running)
+        self.prepare_mua_button.setToolTip(mua_error or "Calculate each selected channel independently.")
+        self.mua_validation_label.setText(
+            "Calculation in progress…" if running else mua_error or "Ready to calculate selected channels."
         )
+        self.mua_save_button.setEnabled(self._quick_session_root is not None and not running)
+        self.mua_csv_button.setEnabled(bool(self._selected_mua_display_entries()) and not running)
+        self.mua_figure_export_button.setEnabled(bool(self._selected_mua_display_entries()) and not running)
         self.prepare_mua_average_button.setEnabled(
             self.store is not None
             and sum(
@@ -4169,6 +4485,10 @@ class MainWindow(QMainWindow):
         self.active_dataset = None
         self.active_registration = None
         self.navigation_state = None
+        self._mat_setup_path = None
+        self._mat_setup_signature = None
+        self._mat_setups = ()
+        self.configured_variables_button.setEnabled(False)
         self._dataset_generation += 1
         for name in self._view_generations:
             self._view_generations[name] += 1
@@ -4696,9 +5016,25 @@ class MainWindow(QMainWindow):
                 and record.data_references[0].dataset.dataset_id == registration.dataset.dataset_id
                 and record.data_references[0].session_handle == registration.session_handle
                 and getattr(record.output, "channel_index", None) == channel
+                and self._record_metadata_matches(record)
             ),
             key=lambda record: record.finished_at_utc,
             default=None,
+        )
+
+    def _record_metadata_matches(self, record: ExecutionRecord) -> bool:
+        if self.active_dataset is None:
+            return False
+        if record.data_references and (
+            record.data_references[0].dataset.dataset_id != self.active_dataset.profile.dataset_id
+        ):
+            return False
+        metadata = self.active_dataset.exploration.summary.metadata
+        return all(
+            item.name not in metadata or (
+                metadata[item.name].value == item.value and metadata[item.name].status == item.status
+            )
+            for item in record.input_metadata
         )
 
     def _refresh_analysis_channel_status(self) -> None:
@@ -4905,6 +5241,137 @@ class MainWindow(QMainWindow):
                 "Stale calcMUA result retained — selection or parameters changed."
             )
         self._schedule_mua_preview()
+        self._update_action_state()
+
+    @staticmethod
+    def _mua_float_parameter(name: str, text: str) -> float:
+        """Accept a decimal comma or point without changing other analysis parsers."""
+        value = MainWindow._float_parameter(name, text.strip().replace(",", "."))
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite.")
+        return value
+
+    def _select_mua_channels(self, selected: bool) -> None:
+        self._set_mua_channels(
+            {int(self.mua_calculation_channels.item(i).data(Qt.UserRole))
+             for i in range(self.mua_calculation_channels.count())} if selected else set()
+        )
+
+    def _use_navigation_mua_channels(self) -> None:
+        self._set_mua_channels(
+            set(self.navigation_state.selected_channels) if self.navigation_state else set()
+        )
+
+    def _set_mua_channels(self, channels: set[int]) -> None:
+        self.mua_calculation_channels.blockSignals(True)
+        for i in range(self.mua_calculation_channels.count()):
+            item = self.mua_calculation_channels.item(i)
+            item.setCheckState(Qt.Checked if int(item.data(Qt.UserRole)) in channels else Qt.Unchecked)
+        self.mua_calculation_channels.blockSignals(False)
+        self._on_mua_calculation_channels_changed()
+
+    def _mua_validation_error(self) -> str | None:
+        if self.active_dataset is None or self.active_registration is None or self.navigation_state is None:
+            return "Load a dataset to calculate MUA."
+        metadata = self.active_dataset.exploration.summary.metadata
+        kind = metadata["signal_kind"]
+        if kind.status is not MetadataStatus.CONFIRMED or kind.value != "raw_voltage":
+            return "Confirm that the source is continuous raw voltage using Confirm raw voltage."
+        rate = metadata["sampling_rate_hz"]
+        if rate.status is not MetadataStatus.CONFIRMED or rate.value is None:
+            return "Confirm the documented sampling rate using Confirm sampling rate."
+        if not any(self.mua_calculation_channels.item(i).checkState() == Qt.Checked
+                   for i in range(self.mua_calculation_channels.count())):
+            return "Select at least one channel to calculate."
+        try:
+            stdmin = self._mua_float_parameter("Signed threshold multiplier", self.mua_stdmin.text())
+            bandwidth = self._mua_float_parameter("KDE bandwidth (s)", self.mua_bandwidth.text())
+            points = self._integer_parameter("Source num_points", self.mua_num_points.text())
+            CalcMUAParameters(stdmin=stdmin, mua_window_s=bandwidth,
+                              mode=self.mua_mode_box.currentData(), num_points=points)
+            self.operation_registry.get(CALC_MUA_ID)
+        except (TypeError, ValueError, KeyError) as exc:
+            return str(exc)
+        return None
+
+    def _confirm_mua_signal_kind(self) -> None:
+        if self.active_dataset is None:
+            return
+        answer = QMessageBox.question(
+            self, "Confirm signal type",
+            "Can you confirm this recording contains continuous raw voltage? "
+            "This records your confirmation without modifying the signal.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        current = self.active_dataset.profile
+        field = "signal_kind"
+        profile = current.model_copy(update={
+            "metadata": current.metadata.model_copy(update={field: "raw_voltage"}),
+            "confirmed_fields": list(dict.fromkeys([*current.confirmed_fields, field])),
+            "inferred_fields": [name for name in current.inferred_fields if name != field],
+            "unknown_fields": [name for name in current.unknown_fields if name != field],
+        })
+        self.active_dataset.exploration.update_profile(profile)
+        self.active_dataset = replace(self.active_dataset, profile=profile)
+        self._invalidate_prepared("signal metadata changed")
+        if self.store is not None:
+            try:
+                self.store.save_profile(profile)
+                self._mark_quick_session_dirty()
+            except (OSError, TypeError, ValueError) as exc:
+                QMessageBox.warning(self, "Metadata not saved", str(exc))
+        self.profile_view.setPlainText(metadata_panel_text(self.active_dataset))
+        self._invalidate_metadata_views()
+
+    def _run_manual_mua_prepared(self) -> None:
+        requests = self._prepared_mua_batch or (
+            (self._prepared_execution,) if self._prepared_execution is not None else ()
+        )
+        if not requests:
+            return
+        if self._assistant_approval_proposal_id is not None:
+            proposal_id = self._assistant_approval_proposal_id
+            self._assistant_tools.dismiss_proposal(proposal_id)
+            self._assistant_approval_proposal_id = None
+            selected = self.assistant_proposal_list.currentItem()
+            if selected is not None and selected.data(Qt.UserRole) == proposal_id:
+                self.assistant_proposal_list.takeItem(self.assistant_proposal_list.row(selected))
+            self.assistant_proposal_details.clear()
+            self.assistant_activity_label.setText("Pending AI proposal dismissed; manual MUA started.")
+        try:
+            approvals = tuple(self.operation_runner.approve(
+                request, approved_by="researcher_manual_action"
+            ) for request in requests)
+        except (TypeError, ValueError) as exc:
+            self._invalidate_prepared(f"manual MUA validation failed: {exc}")
+            self.mua_validation_label.setText(f"Calculation unavailable: {exc}")
+            return
+        self._launch_approved_operations(approvals, manual_action=True)
+
+    def calculate_mua_manually(self) -> None:
+        if self._execution_in_flight:
+            return
+        error = self._mua_validation_error()
+        if error:
+            self.mua_validation_label.setText(error)
+            return
+        try:
+            self._ensure_quick_session()
+        except OSError as exc:
+            self.mua_validation_label.setText(f"Session storage unavailable: {exc}")
+            return
+        self._invalidate_prepared("starting a new manual MUA calculation")
+        self.prepare_calc_mua()
+        self._run_manual_mua_prepared()
+
+    def calculate_mua_average_manually(self) -> None:
+        if self._execution_in_flight:
+            return
+        self._invalidate_prepared("starting a new manual MUA average")
+        self.prepare_mua_average()
+        self._run_manual_mua_prepared()
 
     def _on_mua_calculation_channels_changed(self, _item=None) -> None:
         self._invalidate_prepared("calcMUA channel selection changed")
@@ -4914,6 +5381,7 @@ class MainWindow(QMainWindow):
             )
         if not self.mua_follow_selection_check.isChecked():
             self._schedule_mua_preview()
+        self._update_action_state()
 
     def _on_mua_preview_configuration_changed(self, _value=None) -> None:
         """Selection-follow settings affect only the non-persistent preview."""
@@ -4989,8 +5457,8 @@ class MainWindow(QMainWindow):
             self._render_mua_preview_result(())
             return
         try:
-            stdmin = self._float_parameter("stdmin", self.mua_stdmin.text())
-            bandwidth = self._float_parameter("muawin bandwidth in seconds", self.mua_bandwidth.text())
+            stdmin = self._mua_float_parameter("stdmin", self.mua_stdmin.text())
+            bandwidth = self._mua_float_parameter("muawin bandwidth in seconds", self.mua_bandwidth.text())
             num_points = self._integer_parameter("num_points", self.mua_num_points.text())
             if num_points <= 0:
                 raise ValueError("num_points must be a positive integer.")
@@ -5142,7 +5610,7 @@ class MainWindow(QMainWindow):
         if isinstance(output, CalcMUAOutput):
             label = f"Channel {output.source_channel} · calcMUA · {output.mode}"
         elif isinstance(output, MUAAverageOutput):
-            label = f"Average · {output.contributing_channels} channels"
+            label = "Average · channels " + ", ".join(map(str, output.channel_indices))
         if not label:
             return
         self._add_mua_result_entry(
@@ -5230,7 +5698,7 @@ class MainWindow(QMainWindow):
                     self._mua_provenance_snapshots[execution_id] = snapshot
                     self._add_mua_result_entry(
                         execution_id,
-                        f"Average · {output.contributing_channels} channels",
+                        "Average · channels " + ", ".join(map(str, output.channel_indices)),
                         average=True,
                         displayed=False,
                     )
@@ -5240,11 +5708,34 @@ class MainWindow(QMainWindow):
                 )
                 continue
 
-    def _on_mua_display_changed(self, _value=None) -> None:
+    def _on_mua_display_changed(self, _value=None, *, preferred_id=None) -> None:
         """Visibility changes affect only rendering and never invalidate approval."""
+        self._update_action_state()
         entries = self._selected_mua_display_entries()
+        previous = preferred_id or self.mua_view_channel.currentData()
+        self.mua_view_channel.blockSignals(True)
+        self.mua_view_channel.clear()
+        self.mua_view_channel.addItem("All visible traces", None)
+        for entry in entries:
+            self.mua_view_channel.addItem(str(entry["label"]), entry["execution_id"])
+        index = self.mua_view_channel.findData(previous)
+        self.mua_view_channel.setCurrentIndex(max(0, index))
+        self.mua_view_channel.blockSignals(False)
+        self._show_mua_entries(entries)
+
+    def _on_mua_view_channel_changed(self, _index=None) -> None:
+        self._show_mua_entries(self._selected_mua_display_entries())
+
+    def _show_mua_entries(self, entries) -> None:
+        selected = self.mua_view_channel.currentData()
+        if selected is not None:
+            entries = [entry for entry in entries if entry["execution_id"] == selected]
         if not entries or self.store is None:
+            self._mua_plot_axes = []
+            self._mua_view_timer.stop()
             self._mua_selection_views = []
+            self._mua_artifact_view = None
+            self._current_mua_record = None
             self._render_mua_view()
             return
         if len(entries) == 1:
@@ -5253,6 +5744,14 @@ class MainWindow(QMainWindow):
                 self._current_mua_record = record
                 self._load_mua_record(record)
                 return
+            record = next((r for r in self._execution_records
+                           if r.execution_id == entries[0]["execution_id"]), None)
+            if record is not None and isinstance(record.output, CalcMUAOutput):
+                self._current_mua_record = record
+                self._load_mua_record(record)
+                return
+        self._mua_plot_axes = []
+        self._mua_view_timer.stop()
         self._mua_artifact_view = None
         self.mua_display_label.setText("Reading selected MUAtrace artifacts in a background worker…")
         task = lambda: _read_mua_selection(
@@ -5292,7 +5791,7 @@ class MainWindow(QMainWindow):
                 entries.append(
                     {
                         "execution_id": execution_id,
-                        "label": f"Average · {output.contributing_channels} channels",
+                        "label": "Average · channels " + ", ".join(map(str, output.channel_indices)),
                         "artifact_reference": output.artifact_reference,
                         "sample_start": output.sample_interval.start,
                         "sampling_rate_hz": output.sampling_rate_hz,
@@ -5332,6 +5831,7 @@ class MainWindow(QMainWindow):
             self._prepared_execution = None
             self._prepared_mua_batch = None
             self.operation_review.setPlainText(f"MUA average preparation failed:\n{exc}")
+            self.mua_display_label.setText(f"Cannot average selected traces: {exc}")
             self.analysis_state_label.setText("Failed — select compatible traces and prepare again.")
             self._update_action_state()
             return
@@ -5360,6 +5860,9 @@ class MainWindow(QMainWindow):
             for i in range(self.mua_display_results.count())
             if self.mua_display_results.item(i).checkState() == Qt.Checked
         ]
+        selected = self.mua_view_channel.currentData()
+        if selected is not None:
+            ids = [str(selected)]
         if not ids and self._current_mua_record is not None:
             ids = [self._current_mua_record.execution_id]
         snapshots = [self._mua_provenance_snapshots[item] for item in ids if item in self._mua_provenance_snapshots]
@@ -5368,6 +5871,50 @@ class MainWindow(QMainWindow):
             "MUAtrace provenance",
             __import__("json").dumps(snapshots, indent=2, ensure_ascii=False),
         )
+
+    def _export_mua_csv(self) -> None:
+        if self.store is None:
+            return
+        entries = self._selected_mua_display_entries()
+        if not entries:
+            return
+        filename, _ = QFileDialog.getSaveFileName(self, "Export visible MUAtraces", "", "CSV (*.csv)")
+        if not filename:
+            return
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(".csv")
+        if path.suffix.lower() != ".csv":
+            QMessageBox.warning(self, "Export unavailable", "Choose a .csv filename.")
+            return
+        try:
+            export_mua_csv(path, self.store.mua_artifacts, entries)
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            QMessageBox.warning(self, "MUA export failed", str(exc))
+            return
+        self.mua_display_label.setText(f"Exported complete visible traces to {path.name}.")
+
+    def _export_mua_figure(self) -> None:
+        filename, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export displayed MUAtrace figure", "", "SVG (*.svg);;PDF (*.pdf)"
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(".pdf" if selected_filter.startswith("PDF") else ".svg")
+        if path.suffix.lower() not in {".svg", ".pdf"}:
+            QMessageBox.warning(self, "Export unavailable", "Choose an SVG or PDF filename.")
+            return
+        created = False
+        try:
+            with path.open("xb") as stream:
+                created = True
+                self.mua_figure.savefig(stream, format=path.suffix[1:].lower())
+        except (OSError, ValueError) as exc:
+            if created:
+                path.unlink(missing_ok=True)
+            QMessageBox.warning(self, "Figure export failed", str(exc))
 
     def prepare_calc_mua(self) -> None:
         if self.store is None or self.active_registration is None or self.navigation_state is None:
@@ -5395,8 +5942,8 @@ class MainWindow(QMainWindow):
             self.operation_review.setPlainText("calcMUA preparation failed:\nSelect rel or abs output mode.")
             return
         try:
-            stdmin = self._float_parameter("stdmin", self.mua_stdmin.text())
-            bandwidth = self._float_parameter("muawin bandwidth in seconds", self.mua_bandwidth.text())
+            stdmin = self._mua_float_parameter("stdmin", self.mua_stdmin.text())
+            bandwidth = self._mua_float_parameter("muawin bandwidth in seconds", self.mua_bandwidth.text())
             num_points = self._integer_parameter("num_points", self.mua_num_points.text())
             if num_points <= 0:
                 raise ValueError("num_points must be a positive integer.")
@@ -5447,6 +5994,7 @@ class MainWindow(QMainWindow):
             self._prepared_execution = None
             self._prepared_mua_batch = None
             self.operation_review.setPlainText(f"calcMUA preparation failed:\n{exc}")
+            self.mua_validation_label.setText(f"Cannot calculate MUA: {exc}")
             self.analysis_state_label.setText("Failed — correct calcMUA inputs and prepare again.")
             self._update_action_state()
             return
@@ -5702,6 +6250,10 @@ class MainWindow(QMainWindow):
         if not isinstance(output, CalcMUAOutput):
             self.mua_display_label.setText("calcMUA execution has an incompatible output type.")
             return
+        self._mua_selection_views = []
+        self._mua_plot_limits = []
+        self._mua_plot_axes = []
+        self._mua_view_timer.stop()
         reference = record.data_references[0] if record.data_references else None
         active = (
             reference is not None
@@ -5725,6 +6277,115 @@ class MainWindow(QMainWindow):
             1400,
         )
         self._start_view_worker("mua", task)
+
+    def _refresh_mua_pair(self, *_args) -> None:
+        if self._mua_artifact_view is not None:
+            if self._mua_plot_axes:
+                self._mua_plot_limits = [tuple(axis.get_xlim()) for axis in self._mua_plot_axes]
+                if self.mua_sync_x.isChecked():
+                    self._mua_plot_limits = [self._mua_plot_limits[0]] * 2
+            self._render_mua_view()
+
+    def _reset_mua_plot(self) -> None:
+        self._mua_plot_limits = []
+        self._mua_view_timer.stop()
+        record = self._current_mua_record
+        if self._mua_plot_axes and record is not None and isinstance(record.output, CalcMUAOutput):
+            self._reload_mua_plot_window(full=True)
+        elif self._mua_selection_views:
+            self._render_mua_view()
+
+    def _scale_mua_plot(self, factor: float) -> None:
+        if not self._mua_plot_axes:
+            return
+        axis = self._mua_plot_axes[0]
+        left, right = axis.get_xlim()
+        center = (left + right) / 2
+        half = (right - left) * factor / 2
+        axis.set_xlim(center - half, center + half)
+        self.mua_canvas.draw_idle()
+
+    def _on_mua_limits_changed(self, axis) -> None:
+        if self._mua_rendering or not self._mua_plot_axes:
+            return
+        if self.mua_sync_x.isChecked():
+            limits = tuple(axis.get_xlim())
+            self._mua_plot_limits = [limits, limits]
+        else:
+            self._mua_plot_limits = [tuple(item.get_xlim()) for item in self._mua_plot_axes]
+        self._view_generations["mua"] += 1
+        self._mua_view_timer.start()
+
+    def _reload_mua_plot_window(self, *, full: bool = False) -> None:
+        record = self._current_mua_record
+        if self.store is None or record is None or not isinstance(record.output, CalcMUAOutput):
+            return
+        if self._has_active_view_worker("mua"):
+            self._mua_view_timer.start()
+            return
+        output = record.output
+        start, stop = output.sample_interval.start, output.sample_interval.stop
+        rate = output.sampling_rate_hz if output.sampling_rate_status is MetadataStatus.CONFIRMED else 1
+        window = None
+        if self._mua_plot_limits and not full:
+            left = max(start, math.floor(min(min(pair) for pair in self._mua_plot_limits) * rate))
+            right = min(stop, math.ceil(max(max(pair) for pair in self._mua_plot_limits) * rate) + 1)
+            if right <= left:
+                return
+            window = (left, right)
+        reference = record.data_references[0] if record.data_references else None
+        active = (reference is not None and self.active_registration is not None
+                  and reference.dataset.dataset_id == self.active_registration.dataset.dataset_id)
+        exploration = self.active_dataset.exploration if active and self.active_dataset else None
+        root = self.store.mua_artifacts.root
+        width = max(200, self.mua_canvas.width())
+        self._start_view_worker("mua", lambda: _read_mua_view(
+            root, output.artifact_reference, exploration, output.source_channel,
+            width, window,
+        ))
+
+    def _render_mua_pair(self, view, output: CalcMUAOutput) -> None:
+        self._mua_rendering = True
+        try:
+            self.mua_figure.clear()
+            raw = self.mua_figure.add_subplot(211)
+            mua = self.mua_figure.add_subplot(212, sharex=raw if self.mua_sync_x.isChecked() else None)
+            self._mua_plot_axes = [raw, mua]
+            rate = output.sampling_rate_hz if output.sampling_rate_status is MetadataStatus.CONFIRMED else None
+            scale = rate or 1
+            raw.plot(np.asarray(view["source_sample_indices"]) / scale, view["source_values"],
+                     color="0.35", linewidth=0.8, label="Source signal")
+            if self.mua_show_spikes.isChecked():
+                raw.plot(np.asarray(view["spike_sample_indices"]) / scale, view["spike_amplitudes"],
+                         ".", color="tab:red", label="calcMUA events")
+            if self.mua_show_threshold.isChecked():
+                raw.axhline(output.threshold, color="tab:orange", linestyle="--", label="calcMUA threshold")
+            units = output.amplitude_units if output.amplitude_units_status is MetadataStatus.CONFIRMED else None
+            raw.set_ylabel(f"Amplitude ({units or 'units unknown'})")
+            raw.set_title(f"Channel {output.source_channel} · source")
+            raw.legend(loc="best")
+            mua.plot(np.asarray(view["trace_sample_indices"]) / scale, view["trace_values"],
+                     color="tab:blue", linewidth=1.1, label="calcMUA trace")
+            mua.set_ylabel(f"MUA ({output.mua_units})")
+            mua.set_title(f"Channel {output.source_channel} · calcMUA")
+            mua.set_xlabel("Time from recording sample zero (s)" if rate else "Original sample index")
+            left, right = output.sample_interval.start / scale, output.sample_interval.stop / scale
+            for index, axis in enumerate(self._mua_plot_axes):
+                limits = self._mua_plot_limits[index] if len(self._mua_plot_limits) == 2 else (left, right)
+                axis.set_xlim(*limits)
+                axis.callbacks.connect("xlim_changed", self._on_mua_limits_changed)
+            self.mua_figure.tight_layout()
+            self.mua_display_label.setText(
+                f"Channel {output.source_channel} · {output.event_count} calcMUA events · "
+                f"samples [{output.sample_interval.start}, {output.sample_interval.stop}). "
+                + ("Source filtering is not confirmed. " if output.filtering_status is not MetadataStatus.CONFIRMED else "")
+                + ("Historical metadata. " if self._current_mua_record is not None
+                   and not self._record_metadata_matches(self._current_mua_record) else "")
+                + "Inspect provenance for method and metadata."
+            )
+            self.mua_canvas.draw_idle()
+        finally:
+            self._mua_rendering = False
 
     def _render_mua_view(self) -> None:
         self.mua_figure.clear()
@@ -5789,71 +6450,11 @@ class MainWindow(QMainWindow):
             axis.text(0.5, 0.5, "No calcMUA result selected.", ha="center", va="center", transform=axis.transAxes)
             self.mua_canvas.draw_idle()
             return
-        output = record.output
-        rate = output.sampling_rate_hz if output.sampling_rate_status is MetadataStatus.CONFIRMED else None
-        source_indices = np.asarray(view["source_sample_indices"])
-        source_values = np.asarray(view["source_values"])
-        trace_indices = np.asarray(view["trace_sample_indices"])
-        trace_values = np.asarray(view["trace_values"])
-        source_x = source_indices / rate if rate is not None else source_indices
-        trace_x = trace_indices / rate if rate is not None else trace_indices
-        if source_indices.size:
-            axis.plot(source_x, source_values, color="0.35", linewidth=0.7, label="Source signal")
-        units = output.amplitude_units
-        units_status = output.amplitude_units_status
-        source_units = (
-            f" ({units} [{units_status.value}])"
-            if units is not None and units_status is not MetadataStatus.UNKNOWN
-            else " (units unknown)"
-        )
-        axis.set_ylabel(f"Source amplitude{source_units}")
-        trace_axis = axis.twinx()
-        if trace_indices.size:
-            trace_axis.plot(
-                trace_x,
-                trace_values,
-                color="tab:blue",
-                linewidth=1.2,
-                label="calcMUA trace",
-            )
-        trace_axis.set_ylabel(f"calcMUA ({output.mua_units})")
-        axis.set_xlabel(
-            "Time relative to original recording sample zero (s; no acquisition origin asserted)"
-            if rate is not None
-            else "Original recording sample index (0-based)"
-        )
-        axis.set_title(
-            f"Channel {output.source_channel} · original calcMUA · {output.mode}"
-        )
-        handles_a, labels_a = axis.get_legend_handles_labels()
-        handles_b, labels_b = trace_axis.get_legend_handles_labels()
-        if handles_a or handles_b:
-            axis.legend(handles_a + handles_b, labels_a + labels_b, loc="best")
-        interval = output.sample_interval
-        filtering = (
-            f"{output.filtering_description} [{output.filtering_status.value}]"
-            if output.filtering_description
-            else f"unavailable [{output.filtering_status.value}]"
-        )
-        source_status = "active" if source_indices.size else "inactive / unavailable"
-        warning_text = " Warnings: " + " | ".join(record.warnings) if record.warnings else ""
-        self.mua_display_label.setText(
-            f"{record.operation_id} v{record.operation_version}; implementation "
-            f"{record.implementation_version}; source SHA-256 {output.source_sha256}; "
-            f"dataset {output.dataset_id}; {source_status} source; "
-            f"original samples [{interval.start}, {interval.stop}); "
-            f"{output.event_count} events; threshold {output.threshold:g} "
-            f"{output.amplitude_units or '(units unknown)'} [{output.amplitude_units_status.value}]; "
-            f"noise {output.noise_estimate:g}; "
-            f"stdmin {output.stdmin:g}; bandwidth {output.bandwidth_s:g} s; "
-            f"num_points {output.num_points} (does not change this explicit sample grid); "
-            f"filtering {filtering}; execution {output.execution_id}. "
-            "Trace points map to original samples; click to inspect without rerunning."
-            f"{warning_text}"
-        )
-        self.mua_canvas.draw_idle()
+        self._render_mua_pair(view, record.output)
 
     def _on_mua_plot_click(self, event) -> None:
+        if self._mua_plot_axes:
+            return  # Matplotlib's toolbar owns interaction with the paired plots.
         if self._mua_selection_views:
             if event.xdata is None or self.navigation_state is None:
                 return
@@ -6472,7 +7073,10 @@ class MainWindow(QMainWindow):
         self._worker_thread = thread
         self._worker = worker
         self.analysis_state_label.setText(
-            "Detecting spikes…" if manual_action else "Running approved operation…"
+            "Calculating MUA…" if approvals[0].prepared.operation_id == CALC_MUA_ID else
+            "Averaging MUAtraces…" if approvals[0].prepared.operation_id == AVERAGE_MUA_OPERATION.operation_id else
+            "Detecting spikes…" if manual_action and approvals[0].prepared.operation_id in
+            {NEGATIVE_DETECTOR_ID, SIGNED_PEAK_ID} else "Running analysis…"
         )
         self._update_action_state()
         thread.start()
@@ -6606,7 +7210,7 @@ class MainWindow(QMainWindow):
             if record.status is ExecutionStatus.SUCCEEDED and is_current_dataset:
                 self._current_mua_record = record
                 self.mua_display_label.setText("calcMUA completed; opening project artifact…")
-                self._load_mua_record(record)
+                self._on_mua_display_changed(preferred_id=record.execution_id)
             elif record.status is ExecutionStatus.SUCCEEDED:
                 self._current_mua_record = record
                 self.mua_display_label.setText(
@@ -6622,7 +7226,7 @@ class MainWindow(QMainWindow):
                 self.mua_display_label.setText("Averaged MUAtrace artifact created; opening it for display…")
                 if is_current_dataset:
                     self.workspace_tabs.setCurrentIndex(3)
-                self._on_mua_display_changed()
+                self._on_mua_display_changed(preferred_id=record.execution_id)
             else:
                 message = record.error.message if record.error is not None else "unknown averaging error"
                 self.mua_display_label.setText(f"MUAtrace averaging failed: {message}")
@@ -6632,6 +7236,12 @@ class MainWindow(QMainWindow):
         if record.error is not None:
             self.operation_review.append(f"Execution error: {record.error.message}")
 
+        if record.operation_id in {CALC_MUA_ID, AVERAGE_MUA_OPERATION.operation_id}:
+            name = "calcMUA" if record.operation_id == CALC_MUA_ID else "MUA averaging"
+            self.analysis_state_label.setText(
+                f"{name} completed" if record.status is ExecutionStatus.SUCCEEDED else
+                f"{name} failed — {record.error.message if record.error else 'unknown error'}"
+            )
         try:
             self.store.append_execution_record(record)
             self._pending_save_record = None

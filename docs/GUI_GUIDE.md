@@ -12,6 +12,14 @@ The Research assistant opens in a floating, non-modal window from the **Research
 
 ## Signal exploration
 
+### MATLAB Dataset Setup Wizard
+
+Loading a MATLAB file opens a table of numeric variables, their shapes and data types. Select the variables to configure, choose the channel axis for each 2D array, and select which variable to open first. Use **Configured variables…** to open another selected variable during the current session. The workspace supports one active array at a time. The selection list is held in memory and can be recreated by loading the file again.
+
+Signal type suggestions come from variable names or available file attributes. Review the type, rate and units against the recording documentation, then check **Confirm metadata** for values you can verify. Blank rates and units remain unknown. Unconfirmed suggestions are marked inferred and cannot supply a confirmed timebase. Numeric arrays with unsupported dimensions are shown without an import option. Cells, structs and character arrays are excluded.
+
+The synthetic demo at `examples/synthetic_neural_recording/demo_recording.mat` contains neural, LFP, audio and MUA arrays. Its accompanying metadata documents rates and units for manual confirmation. Simultaneous multimodal display and shared timing require a project model that stores multiple streams, per-stream metadata and synchronization references. Those features remain future work.
+
 For a multichannel dataset, use **Displayed channels** to select the channels to plot. Channel numbers are the original zero-based indices. The signal plots use a scrollable canvas with a minimum height per visible channel. Dense traces may use a display-only min/max envelope; zooming requests a bounded render for the newly visible original sample interval. This representation never feeds scientific operations. If sampling rate is unknown, use **Confirm rate…** to enter a value established by the recording documentation. The application never infers a rate; without confirmation, scientific windows and readouts remain in samples.
 
 X-axis synchronization is initially off. With it off, zoom and pan can explore one channel at a time. With **Synchronize X axes** enabled, a zoom or pan applies to every displayed channel. Use the toolbar's Home control to restore the full-recording viewport. Viewport navigation is separate from the optional analysis interval. To create an analysis interval, drag over the signal after enabling **Select interval**; it is stored as the original-sample half-open range `[start, stop)`. **Clear interval** removes it. A selected interval is used for detector and calcMUA preparation; when none is selected, those operations retain the current visible viewport behavior. Moving the cursor or changing display visibility does not change a saved result. The axis is in seconds only when sampling rate is confirmed; otherwise it is in original sample indices. No acquisition time origin is asserted.
@@ -28,15 +36,25 @@ The Waveforms workspace defaults to the latest compatible detection for its sele
 
 The ISIs workspace defaults to the latest compatible detection for its selected channel and recalculates the histogram as controls change. It uses all detected events from that channel, independent of the waveform display subset and current signal viewport; positive and negative event groups are shown separately. Configure bin width, an optional display maximum, and logarithmic count scaling. Times are shown only with confirmed sampling rate; otherwise intervals remain in samples. Intervals do not cross detector results; the application does not infer acquisition discontinuities within a single supplied detection interval.
 
-Assistant-proposed scientific operations remain proposals until a researcher uses the assistant's explicit approval action. Manual button clicks do not approve an assistant proposal. Operations such as calcMUA and pipeline nodes retain their existing review and approval workflow.
+Assistant-proposed scientific operations remain proposals until a researcher uses the assistant's explicit approval action. Manual button clicks do not approve an assistant proposal. Pipeline nodes retain their existing review and approval workflow.
 
-The MUAtrace workspace's interactive preview requires a confirmed sampling rate, explicit `stdmin`, bandwidth, mode, point count, and an explicitly selected interval. It reuses the existing calcMUA calculation independently per selected channel, runs off the GUI thread, reads only the selected channels and interval, and down-samples extrema for display only. The selected interval itself is materialized for the calculation, so very large selections can still require substantial memory and time. The preview does not create an artifact or execution record. To create a reproducible result, use **Prepare calcMUA**, inspect the operation review, then explicitly approve it. The channel list for a saved calculation remains independent from display visibility.
+In MUAtrace, confirm continuous raw voltage and the documented sampling rate if requested. Select calculation channels, or use **Use Signal Explorer**, set the parameters and click **Calculate MUA**. Each channel runs independently in a worker and creates a project artifact and execution record. A selected analysis interval is used when present; otherwise the current viewport is used. The selected interval is materialized for calculation, so large intervals can require substantial memory and time.
+
+`stdmin` is a signed multiplier of the uncentered median absolute amplitude divided by 0.6745. Its sign selects peak polarity. The Gaussian KDE bandwidth is in seconds and must be positive. Relative mode produces a density in s⁻¹; count-scaled mode produces events s⁻¹. `num_points` is a positive source parameter retained for provenance; the output uses the selected sample grid. The initial UI values are editable examples, not universal scientific defaults. No filtering is performed.
+
+Expand **Choose visible traces and averaging inputs** to change visibility or explicitly select traces for **Calculate Average**. Averaging requires compatible grids, parameters and confirmed source metadata, including units and preprocessing. It rejects nonfinite traces. Display changes do not recalculate results. Results are stored in the active project or quick session. Use **Save session as project** to retain a quick session, **Export CSV** for complete visible traces, or **Export figure** for the displayed SVG/PDF view. Exports refuse to overwrite existing files.
 
 Detection, waveform, ISI, and calcMUA results open in their corresponding result tab after a successful interactive run. MUA averages also open in MUAtrace. Pipeline nodes retain the pipeline workspace and report their run status; a pipeline does not repeatedly switch result tabs. Reopening an existing artifact remains available from the result controls and does not rerun its operation.
 
+## MUAtrace inspection and variable metadata
+
+Use **Edit variable metadata** to review the active variable's signal type, rate, units, filtering description and orientation. Confirmation belongs to that variable. Save the quick session as a project to retain its profiles. When reconnecting the same unchanged MAT source, the wizard restores saved values and their confirmation states; changed sources require a new review. Editing metadata invalidates previews and leaves historical execution snapshots unchanged.
+
+After calculating MUA, choose an individual result from the plot selector to see its source signal and the corresponding density below it. The red markers are the events recorded by calcMUA itself. Toggle markers, threshold and temporal synchronization independently. The plot toolbar provides zoom, pan, history, reset and export. Zoomed views read the selected sample window at original resolution when it fits the display. Choose the all-traces view for the overview; averages show their contributing channels in provenance and do not substitute an individual raw channel.
+
 ## Quick sessions and persistent projects
 
-Loading a dataset starts a temporary, project-backed quick session. It uses the normal operation runner, explicit approval gate, execution history, and project-owned artifact stores. It does not copy the source recording into the temporary store. The project label identifies the session as unsaved.
+Loading a dataset starts a temporary, project-backed quick session. It uses the normal operation runner, execution history, and project-owned artifact stores. It does not copy the source recording into the temporary store. The project label identifies the session as unsaved.
 
 Choose **Save session as project** and a parent folder/name to copy the complete session store into a new project. Existing destinations are refused; the source session stays active until the copied project has been validated. The source recording remains at its original location. Closing a quick session with results or local project-library changes asks whether to save it, discard it, or cancel closing. Persistent projects continue to open through **Open project**.
 
@@ -63,4 +81,6 @@ Launch on Windows from the repository root after installing the declared develop
 ```powershell
 .venv\Scripts\neuroscope.exe
 ```
+
+The test suite currently reports Matplotlib's Qt `AA_UseHighDpiPixmaps` deprecation warning. This is tracked as compatibility maintenance and does not establish scientific validation of the plots.
 

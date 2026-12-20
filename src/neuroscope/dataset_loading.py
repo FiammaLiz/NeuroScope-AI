@@ -49,6 +49,7 @@ def prepare_dataset(
     path: str | Path,
     *,
     delimiter: str | None = None,
+    variable_name: str | None = None,
     select_mat_variable: VariableSelector | None = None,
     confirm_channel_axis: OrientationSelector | None = None,
 ) -> PreparedDataset | None:
@@ -61,13 +62,13 @@ def prepare_dataset(
     if path.suffix.lower() == ".mat" and is_matlab_v73(path):
         return _prepare_matlab_v73(
             path,
-            select_mat_variable=select_mat_variable,
+            select_mat_variable=(lambda _message: variable_name) if variable_name is not None else select_mat_variable,
             confirm_channel_axis=confirm_channel_axis,
+            variable_name=variable_name,
         )
 
-    variable_name: str | None = None
     try:
-        array = load_array(path, delimiter=delimiter)
+        array = load_array(path, delimiter=delimiter, variable_name=variable_name)
     except DataLoadError as exc:
         if path.suffix.lower() != ".mat" or "multiple numeric variables" not in str(exc):
             raise
@@ -110,6 +111,7 @@ def _prepare_matlab_v73(
     *,
     select_mat_variable: VariableSelector | None,
     confirm_channel_axis: OrientationSelector | None,
+    variable_name: str | None = None,
 ) -> PreparedDataset | None:
     """Inspect v7.3 metadata and keep the selected numeric dataset lazy."""
     candidates = inspect_matlab_v73(path)
@@ -118,7 +120,11 @@ def _prepare_matlab_v73(
             "No supported numeric MATLAB v7.3 datasets were found. "
             "Character arrays, cells, structs, and object references are unsupported."
         )
-    if len(candidates) == 1:
+    if variable_name is not None:
+        selected = next((item for item in candidates if item.path == variable_name), None)
+        if selected is None:
+            raise DataLoadError(f"MAT dataset {variable_name!r} is not a supported numeric dataset.")
+    elif len(candidates) == 1:
         selected = candidates[0]
     else:
         message = (
