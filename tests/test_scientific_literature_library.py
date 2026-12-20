@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QAbstractItemView, QApplication
 
 from neuroscope._filesystem import windows_long_path
@@ -47,7 +47,11 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
 
 
 def test_atomic_writes_support_deep_directories_and_long_destination_names(tmp_path):
-    deep_parent = tmp_path.joinpath(*(f"nested-{index:02d}" for index in range(20)))
+    deep_parent = tmp_path
+    index = 0
+    while index < 20 or len(str(deep_parent)) <= 300:
+        deep_parent /= f"nested-{index:02d}"
+        index += 1
     assert len(str(deep_parent)) > 300
 
     json_path = deep_parent / ("record-" + "x" * 228 + ".json")
@@ -362,7 +366,15 @@ def test_controlled_evaluation_suite_covers_policy_and_neuroscience_cases():
         assert required in ids
 
 
-def test_literature_workspace_selects_corpus_and_displays_exact_passages(tmp_path):
+def test_literature_workspace_selects_corpus_and_displays_exact_passages(tmp_path, monkeypatch):
+    settings_path = str(tmp_path / "settings.ini")
+    monkeypatch.setattr(
+        "neuroscope.ui.main_window.QSettings",
+        lambda *_: QSettings(settings_path, QSettings.IniFormat),
+    )
+    for key in tuple(os.environ):
+        if key.startswith(("NEUROSCOPE_OPENAI_", "NEUROSCOPE_OLLAMA_")) or key == "OPENAI_API_KEY":
+            monkeypatch.delenv(key)
     app = QApplication.instance() or QApplication([])
     window = MainWindow()
     window.store = ProjectStore(tmp_path / "project")
@@ -384,8 +396,11 @@ def test_literature_workspace_selects_corpus_and_displays_exact_passages(tmp_pat
     window._search_literature_library()
     assert "Detection and sorting are different operations." in window.literature_results.toPlainText()
     assert str(document.document_id) in window.literature_results.toPlainText()
+    window.assistant_provider_box.setCurrentIndex(window.assistant_provider_box.findData("openai"))
+    assert window.assistant_provider_box.currentData() == "openai"
     window._assistant_external_document_allowlist = (str(document.document_id),)
     window.assistant_provider_box.setCurrentIndex(window.assistant_provider_box.findData("ollama"))
+    assert window.assistant_provider_box.currentData() == "ollama"
     assert window._assistant_external_document_allowlist == ()
     window.close()
     app.processEvents()

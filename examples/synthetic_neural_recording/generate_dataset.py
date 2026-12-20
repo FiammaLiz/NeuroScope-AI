@@ -1,9 +1,11 @@
 """Generate fully synthetic NeuroScope demonstration data (MATLAB v7.3 layout)."""
-from pathlib import Path
 import json
-import numpy as np
+from pathlib import Path
+
 import h5py
+import numpy as np
 from scipy.ndimage import gaussian_filter1d
+
 
 def generate(out):
     out = Path(out)

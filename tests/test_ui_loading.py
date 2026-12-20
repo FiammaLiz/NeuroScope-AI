@@ -518,14 +518,14 @@ def test_cancelled_mat_variable_selection_preserves_all_visible_state(
     _open(window, monkeypatch, first_path)
     before = _visible_state(window)
 
-    def cancel_variable(*args, **kwargs):
+    def cancel_wizard(*args, **kwargs):
         assert _visible_state(window) == before
-        return "", False
+        return main_window_module.QDialog.Rejected
 
     monkeypatch.setattr(
-        main_window_module.QInputDialog,
-        "getText",
-        cancel_variable,
+        main_window_module.DatasetSetupWizard,
+        "exec",
+        cancel_wizard,
     )
 
     _open(window, monkeypatch, mat_path)

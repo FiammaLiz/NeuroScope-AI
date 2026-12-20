@@ -36,7 +36,9 @@ def is_matlab_v73(path: str | Path) -> bool:
         return False
 
 
-def inspect_matlab_v73(path: str | Path) -> tuple[MatlabDatasetInfo, ...]:
+def inspect_matlab_v73(
+    path: str | Path, *, include_unsupported_dimensions: bool = False
+) -> tuple[MatlabDatasetInfo, ...]:
     """List supported numeric datasets without reading their array contents."""
     path = Path(path)
     if not is_matlab_v73(path):
@@ -65,7 +67,7 @@ def inspect_matlab_v73(path: str | Path) -> tuple[MatlabDatasetInfo, ...]:
                 if not _is_numeric_hdf5_dataset(item):
                     return
                 logical_shape = _logical_shape(item.shape)
-                if (
+                if not include_unsupported_dimensions and (
                     len(logical_shape) not in (1, 2)
                     or any(size <= 0 for size in logical_shape)
                 ):
