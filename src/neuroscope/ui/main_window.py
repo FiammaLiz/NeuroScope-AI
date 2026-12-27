@@ -689,6 +689,7 @@ class MainWindow(QMainWindow):
         }
         self._preview_generation = 0
         self._interval_drag_start: int | None = None
+        self._plot_pan_drag: tuple[object, float, float, float] | None = None
         self._result_stale = False
         self._dataset_generation = 0
         self._worker_thread: QThread | None = None
@@ -1345,6 +1346,16 @@ class MainWindow(QMainWindow):
         signal_page = QWidget(); signal_layout = QVBoxLayout(signal_page)
         self.figure = Figure(figsize=(7, 4)); self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumWidth(320)
+        self.canvas.setToolTip(
+            "Wheel: zoom horizontally at the cursor · Ctrl+wheel: vertical zoom · "
+            "Shift+wheel: horizontal scroll · middle-drag: pan · Home: reset · Escape: cancel"
+        )
+        manager = getattr(self.canvas, "manager", None)
+        default_scroll_handler = getattr(manager, "scroll_handler_id", None)
+        if default_scroll_handler is not None:
+            self.canvas.mpl_disconnect(default_scroll_handler)
+        self.canvas.mpl_connect("scroll_event", self._on_plot_scroll)
+        self.canvas.mpl_connect("motion_notify_event", self._on_plot_pan_motion)
         self.canvas.mpl_connect("motion_notify_event", self._on_cursor_motion)
         self.canvas.mpl_connect("motion_notify_event", self._on_threshold_drag_motion)
         self.canvas.mpl_connect("button_press_event", self._on_plot_button_press)
@@ -1926,8 +1937,24 @@ class MainWindow(QMainWindow):
             self.focus_mode_button.setToolTip("Hide the dataset explorer and maximize the scientific workspace (Escape to exit).")
 
     def _exit_focus_mode(self) -> None:
+        self._cancel_plot_interaction()
         if self.focus_mode_button.isChecked():
             self.focus_mode_button.setChecked(False)
+
+    def _cancel_plot_interaction(self) -> None:
+        """Cancel an in-progress plot gesture and any toolbar interaction."""
+        self._plot_pan_drag = None
+        self._dragging_threshold = False
+        self._interval_drag_start = None
+        if hasattr(self, "interval_select_button"):
+            self.interval_select_button.setChecked(False)
+            self._refresh_selection_artists()
+        toolbar = getattr(self, "navigation_toolbar", None)
+        mode = str(getattr(toolbar, "mode", "")).lower()
+        if "zoom" in mode:
+            toolbar.zoom()
+        elif "pan" in mode:
+            toolbar.pan()
 
     @staticmethod
     def _explorer_group(signal_kind: str | None) -> str:
@@ -2250,6 +2277,13 @@ class MainWindow(QMainWindow):
             return
         if getattr(self.navigation_toolbar, "mode", ""):
             return
+        if event.button in (2, 2.0):
+            self._plot_pan_drag = (
+                event.inaxes,
+                float(event.x),
+                *map(float, event.inaxes.get_xlim()),
+            )
+            return
         if event.button not in (1, 1.0):
             return
         threshold_artist = self._threshold_artists.get(event.inaxes)
@@ -2272,6 +2306,9 @@ class MainWindow(QMainWindow):
         self._cursor_selection(channel_index, sample)
 
     def _on_plot_button_release(self, event) -> None:
+        if event.button in (2, 2.0):
+            self._plot_pan_drag = None
+            return
         if self._dragging_threshold:
             self._dragging_threshold = False
             return
@@ -2301,6 +2338,97 @@ class MainWindow(QMainWindow):
         )
         self._schedule_isi_preview()
         self._schedule_mua_preview()
+
+    @staticmethod
+    def _normalized_plot_wheel_steps(event) -> float:
+        """Return wheel motion in notches, including Qt pixel-only events.
+
+        Qt's angle delta is expressed in 1/8-degree units and 120 units is a
+        conventional wheel notch. Some high-resolution devices provide only a
+        pixel delta; 40 logical pixels are treated as one notch. Limit a single
+        event to four notches so malformed or unusually large driver values
+        cannot produce an effectively unbounded zoom.
+        """
+        gui_event = getattr(event, "guiEvent", None)
+        steps = None
+        if gui_event is not None:
+            angle_delta = getattr(gui_event, "angleDelta", None)
+            pixel_delta = getattr(gui_event, "pixelDelta", None)
+            angle_y = angle_delta().y() if callable(angle_delta) else 0
+            pixel_y = pixel_delta().y() if callable(pixel_delta) else 0
+            if angle_y:
+                steps = float(angle_y) / 120.0
+            elif pixel_y:
+                steps = float(pixel_y) / 40.0
+        if steps is None:
+            steps = float(getattr(event, "step", 0.0))
+        if not math.isfinite(steps):
+            return 0.0
+        return max(-4.0, min(4.0, steps))
+
+    def _on_plot_scroll(self, event) -> None:
+        """Zoom or horizontally scroll the hovered signal axis predictably."""
+        axis = getattr(event, "inaxes", None)
+        if (
+            axis not in self._plot_channel_by_axis
+            or self.active_dataset is None
+            or self.navigation_state is None
+        ):
+            return
+        steps = self._normalized_plot_wheel_steps(event)
+        if steps == 0:
+            return
+        key_parts = set(str(getattr(event, "key", "") or "").lower().split("+"))
+        gui_event = getattr(event, "guiEvent", None)
+        modifiers = getattr(gui_event, "modifiers", None)
+        if callable(modifiers):
+            try:
+                mask = modifiers()
+                key_parts.add("ctrl" if mask & Qt.ControlModifier else "")
+                key_parts.add("shift" if mask & Qt.ShiftModifier else "")
+            except (TypeError, ValueError):
+                pass
+        shift = "shift" in key_parts
+        control = bool({"ctrl", "control"} & key_parts)
+        factor = math.exp(-steps * math.log(1.2))
+        if shift:
+            left, right = axis.get_xlim()
+            delta = (right - left) * 0.15 * steps
+            axis.set_xlim(left - delta, right - delta)
+        elif control:
+            anchor = getattr(event, "ydata", None)
+            if anchor is None or not math.isfinite(float(anchor)):
+                return
+            bottom, top = axis.get_ylim()
+            new_bottom = anchor - (anchor - bottom) * factor
+            new_top = anchor + (top - anchor) * factor
+            if new_top > new_bottom:
+                axis.set_ylim(new_bottom, new_top)
+        else:
+            anchor = getattr(event, "xdata", None)
+            if anchor is None or not math.isfinite(float(anchor)):
+                return
+            left, right = axis.get_xlim()
+            new_left = anchor - (anchor - left) * factor
+            new_right = anchor + (right - anchor) * factor
+            if new_right > new_left:
+                axis.set_xlim(new_left, new_right)
+        self.canvas.draw_idle()
+        accept = getattr(gui_event, "accept", None)
+        if callable(accept):
+            accept()
+
+    def _on_plot_pan_motion(self, event) -> None:
+        """Pan horizontally with the middle mouse button, preserving span."""
+        drag = self._plot_pan_drag
+        if drag is None or self.navigation_state is None:
+            return
+        axis, press_x, initial_left, initial_right = drag
+        width = float(getattr(getattr(axis, "bbox", None), "width", 0.0))
+        if width <= 0 or not math.isfinite(float(getattr(event, "x", math.nan))):
+            return
+        data_delta = (float(event.x) - press_x) / width * (initial_right - initial_left)
+        axis.set_xlim(initial_left - data_delta, initial_right - data_delta)
 
     def _on_threshold_drag_motion(self, event) -> None:
         if (
@@ -3807,6 +3935,8 @@ class MainWindow(QMainWindow):
             self._redraw_navigation_view()
 
     def _on_cursor_motion(self, event) -> None:
+        if self._plot_pan_drag is not None:
+            return
         channel_index = self._plot_channel_by_axis.get(event.inaxes)
         if channel_index is None or event.xdata is None or self.active_dataset is None:
             self._hide_cursor_readout()

@@ -428,6 +428,161 @@ def test_channel_zoom_is_independent_until_explicit_synchronization(
     assert window.figure.axes[1].get_xlim() == (4.0, 9.0)
 
 
+def _plot_wheel_event(axis, x, y, *, angle_delta=120, pixel_delta=0, modifiers=Qt.NoModifier):
+    accepted = []
+    native = SimpleNamespace(
+        angleDelta=lambda: SimpleNamespace(y=lambda: angle_delta),
+        pixelDelta=lambda: SimpleNamespace(y=lambda: pixel_delta),
+        modifiers=lambda: modifiers,
+        accept=lambda: accepted.append(True),
+    )
+    event = SimpleNamespace(
+        inaxes=axis,
+        xdata=x,
+        ydata=y,
+        step=angle_delta / 120 if angle_delta else pixel_delta,
+        key=None,
+        guiEvent=native,
+    )
+    return event, accepted
+
+
+def _open_long_vector(window, monkeypatch, tmp_path):
+    path = tmp_path / "wheel-navigation.npy"
+    np.save(path, np.linspace(-1, 1, 1000))
+    _open(window, monkeypatch, path)
+    axis = window.figure.axes[0]
+    axis.set_xlim(100, 900)
+    return axis
+
+
+def test_mouse_wheel_zoom_is_progressive_cursor_centered_and_reversible(
+    window, monkeypatch, tmp_path
+):
+    axis = _open_long_vector(window, monkeypatch, tmp_path)
+    callbacks = window.canvas.callbacks.callbacks.get("scroll_event", {})
+    receivers = [callback() for callback in callbacks.values()]
+    assert sum(
+        getattr(receiver, "__self__", None) is window
+        and getattr(receiver, "__name__", "") == "_on_plot_scroll"
+        for receiver in receivers
+    ) == 1
+    event, accepted = _plot_wheel_event(axis, 300, 0, angle_delta=120)
+    window._on_plot_scroll(event)
+    assert axis.get_xlim() == pytest.approx((133, 800), abs=1)
+    assert accepted == [True]
+
+    first_width = axis.get_xlim()[1] - axis.get_xlim()[0]
+    for _ in range(2):
+        event, _accepted = _plot_wheel_event(axis, 300, 0, angle_delta=120)
+        window._on_plot_scroll(event)
+    zoomed_width = axis.get_xlim()[1] - axis.get_xlim()[0]
+    assert zoomed_width < first_width * 0.72
+
+    event, _accepted = _plot_wheel_event(axis, 300, 0, angle_delta=-120)
+    window._on_plot_scroll(event)
+    assert axis.get_xlim()[1] - axis.get_xlim()[0] > zoomed_width
+
+
+def test_high_resolution_wheel_events_are_normalized_and_ctrl_zoom_is_vertical(
+    window, monkeypatch, tmp_path
+):
+    axis = _open_long_vector(window, monkeypatch, tmp_path)
+    original_x = axis.get_xlim()
+    original_y = axis.get_ylim()
+    event, _accepted = _plot_wheel_event(axis, 300, 0, angle_delta=15)
+    window._on_plot_scroll(event)
+    high_resolution_width = axis.get_xlim()[1] - axis.get_xlim()[0]
+    assert 760 < high_resolution_width < 800
+
+    axis.set_xlim(*original_x)
+    axis.set_ylim(-100, 900)
+    original_y = axis.get_ylim()
+    event, _accepted = _plot_wheel_event(
+        axis, 300, 300, angle_delta=120, modifiers=Qt.ControlModifier
+    )
+    window._on_plot_scroll(event)
+    assert axis.get_xlim() == original_x
+    assert axis.get_ylim()[1] - axis.get_ylim()[0] < original_y[1] - original_y[0]
+
+    axis.set_xlim(*original_x)
+    event, _accepted = _plot_wheel_event(axis, 300, 0, angle_delta=0, pixel_delta=4)
+    window._on_plot_scroll(event)
+    pixel_width = axis.get_xlim()[1] - axis.get_xlim()[0]
+    assert 760 < pixel_width < 800
+
+
+def test_shift_wheel_and_middle_drag_pan_and_home_reset(window, monkeypatch, tmp_path):
+    axis = _open_long_vector(window, monkeypatch, tmp_path)
+    axis.set_xlim(200, 400)
+    event, _accepted = _plot_wheel_event(
+        axis, 300, 0, angle_delta=120, modifiers=Qt.ShiftModifier
+    )
+    window._on_plot_scroll(event)
+    assert axis.get_xlim() == pytest.approx((170, 370))
+
+    press_x = axis.bbox.x0 + axis.bbox.width / 2
+    press = SimpleNamespace(
+        inaxes=axis, xdata=270, ydata=0, x=press_x, button=2
+    )
+    window._on_plot_button_press(press)
+    move = SimpleNamespace(x=press_x + axis.bbox.width / 2)
+    window._on_plot_pan_motion(move)
+    assert axis.get_xlim() == pytest.approx((70, 270), abs=1)
+    window._on_plot_button_release(SimpleNamespace(button=2))
+    assert window._plot_pan_drag is None
+
+    window.navigation_toolbar.home()
+    axis = window.figure.axes[0]
+    assert axis.get_xlim() == pytest.approx((0, 1000))
+
+
+def test_plot_gestures_keep_interval_selection_and_escape_cancellation(
+    window, monkeypatch, tmp_path
+):
+    axis = _open_long_vector(window, monkeypatch, tmp_path)
+    window.interval_select_button.setChecked(True)
+    window._on_plot_button_press(
+        SimpleNamespace(inaxes=axis, xdata=120.0, ydata=0.0, x=100.0, button=1)
+    )
+    assert window._interval_drag_start == 120
+    window._on_plot_button_release(
+        SimpleNamespace(inaxes=axis, xdata=180.0, ydata=0.0, button=1)
+    )
+    assert window.scientific_selection.analysis_interval.start == 120
+    assert window.scientific_selection.analysis_interval.stop == 181
+    assert not window.interval_select_button.isChecked()
+
+    window.navigation_toolbar.zoom()
+    window._on_plot_button_press(
+        SimpleNamespace(inaxes=axis, xdata=150.0, ydata=0.0, x=100.0, button=2)
+    )
+    assert window._plot_pan_drag is None
+    window.interval_select_button.setChecked(True)
+    window._interval_drag_start = 150
+    window._exit_focus_mode()
+    assert window._interval_drag_start is None
+    assert not window.interval_select_button.isChecked()
+    assert not window.navigation_toolbar.mode
+
+
+def test_wheel_zoom_preserves_confirmed_physical_time_coordinates(
+    window, monkeypatch, tmp_path
+):
+    axis = _open_long_vector(window, monkeypatch, tmp_path)
+    window.set_confirmed_sampling_rate(1000)
+    axis = window.figure.axes[0]
+    axis.set_xlim(0.2, 0.8)
+    event, _accepted = _plot_wheel_event(axis, 0.4, 0, angle_delta=120)
+    window._on_plot_scroll(event)
+    left, right = axis.get_xlim()
+    assert right > left
+    assert right - left == pytest.approx(0.5, abs=0.003)
+    assert window.navigation_state.visible_window.start == pytest.approx(left * 1000, abs=1)
+    assert window.navigation_state.visible_window.stop == pytest.approx(right * 1000, abs=1)
+    assert axis.get_xlabel() == "Time relative to sample 0 (s)"
+
+
 def test_collapsible_panels_resize_and_context_controls_preserve_state(window, app):
     window.resize(960, 600)
     window.show()
