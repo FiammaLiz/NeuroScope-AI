@@ -1110,13 +1110,19 @@ def test_worker_failure_is_reported_and_saved(window, tmp_path, monkeypatch, app
 
     monkeypatch.setattr(window.dataset_store, "resolve", fail_resolve)
     _approve_dialogs(monkeypatch)
-    monkeypatch.setattr(main_window_module.QMessageBox, "critical", lambda *args: None)
+    errors = []
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "critical",
+        lambda *args: errors.append(args[1:3]),
+    )
     window.approve_and_run()
     _wait_for_worker(window, app)
 
     assert window._current_record.status.value == "failed"
     assert "controlled worker failure" in window._current_record.error.message
     assert window.store.load_execution_history()[0]["status"] == "failed"
+    assert errors and "controlled worker failure" in errors[0][1]
 
 
 def test_running_worker_prevents_close_until_lazy_source_is_safe(

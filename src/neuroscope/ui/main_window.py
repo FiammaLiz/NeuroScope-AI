@@ -14,8 +14,18 @@ from uuid import UUID, uuid4
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import (
+    QObject,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -31,6 +41,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -45,6 +56,8 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTextEdit,
     QToolBar,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -776,40 +789,65 @@ class MainWindow(QMainWindow):
         top = QToolBar("Project controls", self)
         top.setMovable(False)
         self.load_button = QPushButton("Load dataset")
+        self.load_button.setText("Load")
+        self.load_button.setToolTip("Load a dataset or configure MATLAB variables.")
         self.load_button.clicked.connect(self.load_dataset)
         self.configured_variables_button = QPushButton("Configured variables…")
+        self.configured_variables_button.setText("Variables")
+        self.configured_variables_button.setToolTip("Open a configured variable from the active MATLAB file.")
         self.configured_variables_button.setEnabled(False)
         self.configured_variables_button.clicked.connect(self.open_configured_variable)
         self.edit_metadata_button = QPushButton("Edit variable metadata…")
+        self.edit_metadata_button.setText("Metadata")
+        self.edit_metadata_button.setToolTip("Review or edit metadata for the active variable.")
         self.edit_metadata_button.clicked.connect(self.edit_active_metadata)
         self.project_button = QPushButton("Select / create project")
+        self.project_button.setText("Project")
+        self.project_button.setToolTip("Select or create project storage.")
         self.project_button.clicked.connect(self.select_project)
         self.open_project_button = QPushButton("Open project")
+        self.open_project_button.setText("Open")
+        self.open_project_button.setToolTip("Open an existing NeuroScope project.")
         self.open_project_button.clicked.connect(self.open_project)
         self.project_label = QLabel("No dataset loaded")
         self.project_path_label = QLabel("No project selected")
         self.save_session_button = QPushButton("Save session as project")
+        self.save_session_button.setText("Save project")
+        self.save_session_button.setToolTip("Save the current quick session as a persistent project.")
         self.save_session_button.setEnabled(False)
         self.save_session_button.clicked.connect(self.save_quick_session_as_project)
         self.sidebar_toggle_button = QPushButton("Hide controls")
+        self.sidebar_toggle_button.setText("Hide explorer")
+        self.sidebar_toggle_button.setToolTip("Hide or restore the dataset explorer and analysis controls.")
         self.sidebar_toggle_button.clicked.connect(self._toggle_sidebar_panel)
+        self.focus_mode_button = QPushButton("Focus visualization")
+        self.focus_mode_button.setCheckable(True)
+        self.focus_mode_button.setToolTip("Hide the dataset explorer and maximize the scientific workspace (Escape to exit).")
+        self.focus_mode_button.toggled.connect(self._set_focus_mode)
         top.addWidget(self.load_button)
         top.addWidget(self.configured_variables_button)
         top.addWidget(self.edit_metadata_button)
         self.project_label.setMinimumWidth(100)
+        self.project_label.setMaximumWidth(190)
         self.project_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         top.addWidget(self.project_label)
         top.addWidget(self.save_session_button)
         top.addWidget(self.sidebar_toggle_button)
+        top.addWidget(self.focus_mode_button)
         top.addWidget(self.open_project_button)
         top.addWidget(self.project_button)
         layout.addWidget(top)
-        project_row = QHBoxLayout()
+        self.project_row_widget = QWidget()
+        project_row = QHBoxLayout(self.project_row_widget)
         project_row.addWidget(QLabel("Project storage:"))
         self.project_path_label.setMinimumWidth(0)
         self.project_path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         project_row.addWidget(self.project_path_label, 1)
-        layout.addLayout(project_row)
+        layout.addWidget(self.project_row_widget)
+        self._focus_saved_sidebar_collapsed = False
+        self._focus_escape_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self._focus_escape_shortcut.setContext(Qt.WindowShortcut)
+        self._focus_escape_shortcut.activated.connect(self._exit_focus_mode)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("mainWorkspaceSplitter")
@@ -817,19 +855,46 @@ class MainWindow(QMainWindow):
         left_content = QWidget(); left_layout = QVBoxLayout(left_content)
         left_content.setMinimumWidth(255)
         left_content.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        left_layout.addWidget(QLabel("Dataset information"))
+        left_layout.addWidget(QLabel("Dataset explorer"))
+        self.dataset_explorer = QTreeWidget()
+        self.dataset_explorer.setHeaderHidden(True)
+        self.dataset_explorer.setMaximumHeight(165)
+        self.dataset_explorer.setMinimumHeight(78)
+        self.dataset_explorer.setToolTip(
+            "Configured variables are grouped by signal type. Double-click a variable to open it."
+        )
+        self.dataset_explorer.itemDoubleClicked.connect(self._open_explorer_variable)
+        left_layout.addWidget(self.dataset_explorer)
         sampling_row = QHBoxLayout()
         self.sampling_rate_status_label = QLabel("Sampling rate: unknown")
         self.confirm_sampling_rate_button = QPushButton("Confirm rate…")
         self.confirm_sampling_rate_button.clicked.connect(self._confirm_sampling_rate_from_ui)
         sampling_row.addWidget(self.sampling_rate_status_label, 1)
         sampling_row.addWidget(self.confirm_sampling_rate_button)
+        self.dataset_properties_button = QPushButton("Properties…")
+        self.dataset_properties_button.setToolTip("Inspect complete dataset metadata and validation details.")
+        self.dataset_properties_button.clicked.connect(self._inspect_dataset_properties)
+        sampling_row.addWidget(self.dataset_properties_button)
         left_layout.addLayout(sampling_row)
         self.profile_view = QTextEdit(); self.profile_view.setReadOnly(True)
-        left_layout.addWidget(self.profile_view)
+        self.profile_view.hide()
+        self.dataset_summary_label = QLabel("No active variable")
+        self.dataset_summary_label.setWordWrap(False)
+        self.dataset_summary_label.setMinimumWidth(0)
+        self.dataset_summary_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.dataset_summary_label.setToolTip("Active variable, units, and metadata confirmation state.")
+        left_layout.addWidget(self.dataset_summary_label)
         left_layout.addWidget(QLabel("Displayed channels (0-based original indices)"))
         self.display_channel_list = QListWidget()
         self.display_channel_list.setVisible(False)
+        self.display_channel_list.setViewMode(QListView.IconMode)
+        self.display_channel_list.setFlow(QListView.LeftToRight)
+        self.display_channel_list.setWrapping(True)
+        self.display_channel_list.setGridSize(QSize(112, 28))
+        self.display_channel_list.setResizeMode(QListView.Adjust)
+        self.display_channel_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.display_channel_list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.display_channel_list.setMaximumHeight(92)
         self.display_channel_list.itemChanged.connect(self._on_display_channels_changed)
         left_layout.addWidget(self.display_channel_list)
         display_actions = QHBoxLayout()
@@ -1249,6 +1314,10 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         review_header = QHBoxLayout()
         review_header.addWidget(self.analysis_state_label, 1)
+        self.inspect_operation_details_button = QPushButton("Inspect details…")
+        self.inspect_operation_details_button.setToolTip("View saved operation inputs, warnings, and provenance.")
+        self.inspect_operation_details_button.clicked.connect(self._inspect_operation_details)
+        review_header.addWidget(self.inspect_operation_details_button)
         review_header.addWidget(self.approve_button)
         review_header.addWidget(self.save_record_button)
         right_layout.addLayout(review_header)
@@ -1258,8 +1327,9 @@ class MainWindow(QMainWindow):
         operation_review_layout = QVBoxLayout(self.operation_review_group)
         operation_review_layout.setContentsMargins(6, 4, 6, 4)
         operation_review_layout.addWidget(self.operation_review)
-        self.operation_review.textChanged.connect(self._expand_pending_operation_review)
-        right_layout.addWidget(self.operation_review_group)
+        # Retain the compatibility object for prepared-operation details, but
+        # keep it out of the permanent scientific workspace layout.
+        self.operation_review_group.hide()
         self.workspace_tabs = QTabWidget()
         def add_scrollable_workspace_page(page: QWidget, title: str) -> None:
             """Keep dense analysis pages usable in narrow desktop windows."""
@@ -1829,14 +1899,126 @@ class MainWindow(QMainWindow):
         if self._sidebar_collapsed:
             width = max(270, min(380, getattr(self, "_sidebar_preferred_width", 350)))
             self.main_splitter.setSizes([width, max(1, self.width() - width)])
-            self.sidebar_toggle_button.setText("Hide controls")
+            self.sidebar_toggle_button.setText("Hide explorer")
             self._sidebar_collapsed = False
         else:
             if sizes and sizes[0] > 0:
                 self._sidebar_preferred_width = max(270, sizes[0])
             self.main_splitter.setSizes([0, max(1, sum(sizes))])
-            self.sidebar_toggle_button.setText("Show controls")
+            self.sidebar_toggle_button.setText("Show explorer")
             self._sidebar_collapsed = True
+
+    def _set_focus_mode(self, enabled: bool) -> None:
+        """Temporarily hide auxiliary panels while preserving workspace state."""
+        enabled = bool(enabled)
+        if enabled:
+            self._focus_saved_sidebar_collapsed = self._sidebar_collapsed
+            if not self._sidebar_collapsed:
+                self._toggle_sidebar_panel()
+            self.project_row_widget.hide()
+            self.focus_mode_button.setText("Exit focus mode (Esc)")
+            self.focus_mode_button.setToolTip("Restore the dataset explorer and project details. Press Escape to exit focus mode.")
+        else:
+            self.project_row_widget.show()
+            if not self._focus_saved_sidebar_collapsed and self._sidebar_collapsed:
+                self._toggle_sidebar_panel()
+            self.focus_mode_button.setText("Focus visualization")
+            self.focus_mode_button.setToolTip("Hide the dataset explorer and maximize the scientific workspace (Escape to exit).")
+
+    def _exit_focus_mode(self) -> None:
+        if self.focus_mode_button.isChecked():
+            self.focus_mode_button.setChecked(False)
+
+    @staticmethod
+    def _explorer_group(signal_kind: str | None) -> str:
+        if signal_kind == "raw_voltage":
+            return "Raw neural voltage"
+        if signal_kind == "lfp":
+            return "LFP"
+        if signal_kind in {"audio", "acoustic_envelope", "behavioral"}:
+            return "Audio and behavioral signals"
+        if signal_kind in {"mua", "spike_times"}:
+            return "MUA and spike events"
+        return "Other configured signals"
+
+    def _refresh_dataset_explorer(self) -> None:
+        """Show configured source variables by modality with compact metadata."""
+        if not hasattr(self, "dataset_explorer"):
+            return
+        active_name = (
+            self.active_dataset.profile.dataset_path
+            if self.active_dataset is not None else None
+        )
+        self.dataset_explorer.clear()
+        grouped: dict[str, list[VariableSetup]] = {}
+        for setup in self._mat_setups:
+            grouped.setdefault(self._explorer_group(setup.signal_kind), []).append(setup)
+        if not grouped:
+            self.dataset_explorer.addTopLevelItem(QTreeWidgetItem(["Load a dataset to explore configured variables"]))
+            return
+        order = (
+            "Raw neural voltage", "LFP", "Audio and behavioral signals",
+            "MUA and spike events", "Other configured signals",
+        )
+        for group_name in order:
+            setups = grouped.get(group_name, ())
+            if not setups:
+                continue
+            parent = QTreeWidgetItem([f"{group_name} ({len(setups)})"])
+            self.dataset_explorer.addTopLevelItem(parent)
+            for setup in setups:
+                name = setup.variable.name
+                active = name == active_name
+                child = QTreeWidgetItem([("● " if active else "") + name])
+                child.setData(0, Qt.UserRole, name)
+                details = [f"Shape: {setup.variable.shape}", f"Type: {setup.variable.dtype}"]
+                details.append(f"Signal type: {setup.signal_kind or 'unknown'} ({'confirmed' if setup.confirmed else 'inferred'})")
+                details.append(
+                    f"Sampling rate: {setup.sampling_rate_hz:g} Hz ({'confirmed' if setup.confirmed else 'inferred'})"
+                    if setup.sampling_rate_hz is not None else "Sampling rate: unknown"
+                )
+                details.append(
+                    f"Channel axis: {setup.channel_axis}"
+                    if setup.channel_axis is not None else "Single channel"
+                )
+                details.append(f"Units: {setup.units or 'unknown'}")
+                child.setToolTip(0, "\n".join(details))
+                child.setTextAlignment(0, Qt.AlignLeft | Qt.AlignVCenter)
+                parent.addChild(child)
+            parent.setExpanded(True)
+        self.dataset_explorer.expandAll()
+
+    def _open_explorer_variable(self, item: QTreeWidgetItem, _column: int) -> None:
+        name = item.data(0, Qt.UserRole)
+        if not name or self._mat_setup_path is None:
+            return
+        if name == (self.active_dataset.profile.dataset_path if self.active_dataset else None):
+            return
+        setup = next((entry for entry in self._mat_setups if entry.variable.name == name), None)
+        if setup is None:
+            return
+        try:
+            saved = self._saved_mat_profiles(self._mat_setup_path).get(name)
+            if saved is not None:
+                metadata = saved.metadata
+                populated = [field for field in (
+                    "signal_kind", "sampling_rate_hz", "units", "filtering_description"
+                ) if getattr(metadata, field) is not None]
+                setup = replace(
+                    setup,
+                    signal_kind=metadata.signal_kind,
+                    sampling_rate_hz=metadata.sampling_rate_hz,
+                    channel_axis=metadata.channel_axis,
+                    units=metadata.units,
+                    filtering_description=metadata.filtering_description,
+                    confirmed=bool(populated) and all(
+                        field in saved.confirmed_fields for field in populated
+                    ),
+                )
+            self._open_mat_setup(self._mat_setup_path, setup)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Could not open configured variable", str(exc))
+        self._refresh_dataset_explorer()
 
     def _open_assistant_window(self, _checked: bool = False) -> None:
         """Show the existing assistant dialog without replacing its state."""
@@ -2653,6 +2835,7 @@ class MainWindow(QMainWindow):
             self._mat_setup_signature = (stat.st_size, stat.st_mtime_ns)
             self._mat_setups = setups
             self.configured_variables_button.setEnabled(True)
+            self._refresh_dataset_explorer()
             return
         delimiter = None
         if path.suffix.lower() == ".txt":
@@ -2801,6 +2984,7 @@ class MainWindow(QMainWindow):
         self._refresh_threshold_artists()
         if self.active_dataset:
             self.profile_view.setPlainText(metadata_panel_text(self.active_dataset))
+        self._refresh_dataset_explorer()
         self._refresh_sampling_rate_status()
         self._redraw_navigation_view()
         self._update_action_state()
@@ -2958,8 +3142,16 @@ class MainWindow(QMainWindow):
         if self.active_dataset is None:
             self.sampling_rate_status_label.setText("Sampling rate: unknown")
             self.confirm_sampling_rate_button.setText("Confirm rate…")
+            self.dataset_summary_label.setText("No active variable")
             return
         entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+        kind = self.active_dataset.exploration.summary.metadata["signal_kind"]
+        units = self.active_dataset.exploration.summary.metadata["units"]
+        self.dataset_summary_label.setText(
+            f"{self.active_dataset.profile.dataset_path or self.active_dataset.profile.name} · "
+            f"{kind.value or 'signal type unknown'} [{kind.status.value}] · "
+            f"units {units.value or 'unknown'} [{units.status.value}]"
+        )
         if entry.status is MetadataStatus.CONFIRMED and entry.value is not None:
             self.sampling_rate_status_label.setText(
                 f"Sampling rate: {float(entry.value):g} Hz [confirmed]"
@@ -2970,6 +3162,37 @@ class MainWindow(QMainWindow):
                 f"Sampling rate: {entry.status.value}"
             )
             self.confirm_sampling_rate_button.setText("Confirm rate…")
+
+    def _show_details_dialog(self, title: str, details: str) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(min(760, max(520, self.width() - 120)), 560)
+        layout = QVBoxLayout(dialog)
+        text = QTextEdit()
+        text.setReadOnly(True)
+        text.setLineWrapMode(QTextEdit.WidgetWidth)
+        text.setPlainText(details or "No details are available for this item.")
+        layout.addWidget(text, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _inspect_dataset_properties(self) -> None:
+        if self.active_dataset is None:
+            QMessageBox.information(self, "Dataset properties", "Load a dataset to inspect its properties.")
+            return
+        self._show_details_dialog(
+            "Dataset properties",
+            metadata_panel_text(self.active_dataset),
+        )
+
+    def _inspect_operation_details(self) -> None:
+        self._show_details_dialog(
+            "Analysis details and provenance",
+            self.operation_review.toPlainText(),
+        )
 
     def set_confirmed_sampling_rate(self, sampling_rate_hz: float) -> None:
         """Persist an explicitly supplied rate without changing the source samples."""
@@ -3092,6 +3315,7 @@ class MainWindow(QMainWindow):
 
         self.active_dataset = prepared
         self.active_registration = registration
+        self._refresh_dataset_explorer()
         if self.store is not None:
             try:
                 self.store.save_profile(prepared.profile)
@@ -3533,9 +3757,12 @@ class MainWindow(QMainWindow):
         self._updating_plot = False
         if len(selected_channels) > 1:
             self.figure.supylabel(y_label)
-        self.figure.set_size_inches(7, max(3.2, len(selected_channels) * 1.15), forward=True)
+        figure_width = max(4.0, self.canvas.width() / self.figure.dpi)
+        self.figure.set_size_inches(
+            figure_width, max(3.2, len(selected_channels) * 1.15), forward=True
+        )
         self.canvas.setMinimumHeight(max(280, len(selected_channels) * 135))
-        self.figure.subplots_adjust(left=0.10, right=0.99, top=0.98, bottom=0.08, hspace=0.18)
+        self.figure.subplots_adjust(left=0.085, right=0.995, top=0.985, bottom=0.075, hspace=0.18)
         self.navigation_toolbar.update()
         self._refresh_detection_artists()
         self._refresh_selection_artists()
@@ -4489,6 +4716,7 @@ class MainWindow(QMainWindow):
         self._mat_setup_signature = None
         self._mat_setups = ()
         self.configured_variables_button.setEnabled(False)
+        self._refresh_dataset_explorer()
         self._dataset_generation += 1
         for name in self._view_generations:
             self._view_generations[name] += 1
@@ -6959,10 +7187,12 @@ class MainWindow(QMainWindow):
             self,
             "Approve scientific operation",
             (
-                "Approve and run every independently prepared channel operation listed in the review panel?"
+                "Approve and run every independently prepared channel operation?"
                 if self._prepared_mua_batch is not None
-                else "Approve and run exactly the prepared operation shown in the review panel?"
-            ),
+                else "Approve and run exactly the prepared operation?"
+            )
+            + "\n\n"
+            + self.operation_review.toPlainText(),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -7252,6 +7482,16 @@ class MainWindow(QMainWindow):
             self.save_record_button.setVisible(True)
             self.operation_review.append(
                 f"Execution record is not yet saved. Save failed: {exc}"
+            )
+        if record.status is ExecutionStatus.FAILED:
+            message = (
+                record.error.message
+                if record.error is not None else "The operation failed without error details."
+            )
+            QMessageBox.critical(
+                self,
+                f"{record.operation_id} failed",
+                f"{message}\n\nUse Inspect details… for the complete execution record and provenance.",
             )
         self._refresh_detection_artists()
         self.canvas.draw_idle()

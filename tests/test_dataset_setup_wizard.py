@@ -6,18 +6,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 from scipy.io import savemat
 
 from neuroscope.dataset_loading import prepare_dataset
 from neuroscope.exploration import SampleWindow
 from neuroscope.mat_setup import (
+    MatVariable,
     VariableSetup,
     apply_variable_setup,
     discover_mat_variables,
     suggested_kind,
 )
 from neuroscope.ui.dataset_setup import DatasetSetupWizard
+from neuroscope.ui.main_window import MainWindow
 
 
 @pytest.fixture(scope="module")
@@ -93,6 +96,14 @@ def test_wizard_requires_orientation_and_keeps_suggestions_unconfirmed(
     )
     assert configured.exploration.summary.metadata["units"].status.value == "confirmed"
     configured.close()
+    wizard.close()
+
+
+def test_wizard_prefers_configured_raw_neural_variable(tmp_path):
+    path = tmp_path / "signals.mat"
+    savemat(path, {"MUAtraces": np.zeros(10), "neural_signal": np.zeros(10)})
+    wizard = DatasetSetupWizard(discover_mat_variables(path))
+    assert wizard.open_box.currentData() == "neural_signal"
     wizard.close()
 
 
@@ -247,3 +258,63 @@ def test_confirmed_variable_metadata_survives_project_reopen(app, tmp_path, monk
     reopened._open_mat_setup(path, neural)
     assert reopened.active_dataset.exploration.summary.metadata["filtering_description"].status.value == "confirmed"
     reopened.close()
+
+
+def test_dataset_explorer_groups_variables_and_opens_selection_directly(app, tmp_path, monkeypatch):
+    path = tmp_path / "signals.mat"
+    variables = (
+        MatVariable("channel_neural_data", (2, 20), "MATLAB double", {}),
+        MatVariable("channel_lfp_data", (2, 20), "MATLAB double", {}),
+        MatVariable("filtered_audio_data", (20,), "MATLAB double", {}),
+        MatVariable("MUAtraces", (20, 2), "MATLAB double", {}),
+        MatVariable("custom_data", (20,), "MATLAB double", {}),
+    )
+    setups = tuple(
+        VariableSetup(variable, kind, 30000 if kind != "audio" else 44100,
+                      0 if len(variable.shape) == 2 else None, "uV", True)
+        for variable, kind in zip(
+            variables, ("raw_voltage", "lfp", "audio", "mua", None), strict=True
+        )
+    )
+    window = MainWindow()
+    window._mat_setup_path = path
+    window._mat_setup_signature = (0, 0)
+    window._mat_setups = setups
+    window._refresh_dataset_explorer()
+    groups = {
+        window.dataset_explorer.topLevelItem(index).text(0).split(" (")[0]:
+        window.dataset_explorer.topLevelItem(index)
+        for index in range(window.dataset_explorer.topLevelItemCount())
+    }
+    assert set(groups) == {
+        "Raw neural voltage", "LFP", "Audio and behavioral signals",
+        "MUA and spike events", "Other configured signals",
+    }
+    opened = []
+    monkeypatch.setattr(window, "_open_mat_setup", lambda source, setup: opened.append((source, setup.variable.name)))
+    item = groups["Audio and behavioral signals"].child(0)
+    tooltip = item.toolTip(0)
+    window.dataset_explorer.itemDoubleClicked.emit(item, 0)
+    assert opened == [(path, "filtered_audio_data")]
+    assert "Sampling rate: 44100 Hz (confirmed)" in tooltip
+    window.close()
+
+
+def test_focus_mode_restores_dataset_explorer_with_escape(app):
+    window = MainWindow()
+    window.show()
+    app.processEvents()
+    window.workspace_tabs.setCurrentIndex(0)
+    initial_tab = window.workspace_tabs.currentIndex()
+    window.focus_mode_button.setChecked(True)
+    app.processEvents()
+    assert window._sidebar_collapsed
+    assert window.project_row_widget.isHidden()
+    assert window.workspace_tabs.currentIndex() == initial_tab
+    QTest.keyClick(window.workspace_tabs, Qt.Key_Escape)
+    app.processEvents()
+    assert not window.focus_mode_button.isChecked()
+    assert not window._sidebar_collapsed
+    assert not window.project_row_widget.isHidden()
+    assert window.workspace_tabs.currentIndex() == initial_tab
+    window.close()

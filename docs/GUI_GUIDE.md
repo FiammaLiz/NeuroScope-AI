@@ -6,7 +6,11 @@ The left sidebar contains dataset metadata, channel visibility, detector control
 
 The workspace tabs contain the signal and detection view, waveforms, ISIs, MUAtrace, pipelines, and literature. Selecting a workspace tab selects the matching control page. Existing parameter and selection values remain in their widgets when changing tabs.
 
-The scientific workspace fills the space to the right of the sidebar. Its active visualization tab expands with the window. The **Operation review and result details** section is collapsed when there is no prepared request and expands for a request awaiting approval.
+Use the **Focus visualization** button to hide the dataset explorer and project details. Press **Escape** or click **Exit focus mode** to restore the previous explorer visibility. The active tab, channel selection, and current view remain in place.
+
+The scientific workspace fills the space to the right of the sidebar. Its active visualization tab expands with the window. Operation details are available through **Inspect details…** and do not reserve plot space. An assistant proposal is reviewed in the assistant panel and still requires explicit researcher approval.
+
+The dataset explorer shows the active variable, rate status and units in a compact summary. Choose **Properties…** to inspect complete dimensions, data type, channel and sample counts, validation status, and metadata. The displayed-channel selector uses a compact grid with scrolling when needed. The controls below it remain available for the selected analysis tab.
 
 The Research assistant opens in a floating, non-modal window from the **Research Assistant** button near the workspace's bottom-right corner. It can be moved, resized, minimized, or closed while the scientific workspace remains interactive. Closing it hides the existing window; reopening preserves the conversation, provider, profile, and pending proposal state. Provider/model, Ollama endpoint, and scientific profile controls are grouped under **Assistant settings**. Scientific workflows remain usable when the assistant is offline.
 
@@ -14,7 +18,7 @@ The Research assistant opens in a floating, non-modal window from the **Research
 
 ### MATLAB Dataset Setup Wizard
 
-Loading a MATLAB file opens a table of numeric variables, their shapes and data types. Select the variables to configure, choose the channel axis for each 2D array, and select which variable to open first. Use **Configured variables…** to open another selected variable during the current session. The workspace supports one active array at a time. The selection list is held in memory and can be recreated by loading the file again.
+Loading a MATLAB file opens a table of numeric variables, their shapes and data types. Select the variables to configure, choose the channel axis for each 2D array, and select which variable to open first. Configured variables remain visible in the compact dataset explorer, grouped by modality. Double-click a variable to open it without reopening the setup wizard. **Configured variables…** remains available as an alternate selector. The workspace still displays one active array at a time. The selection list is held in memory and can be recreated by loading the file again.
 
 Signal type suggestions come from variable names or available file attributes. Review the type, rate and units against the recording documentation, then check **Confirm metadata** for values you can verify. Blank rates and units remain unknown. Unconfirmed suggestions are marked inferred and cannot supply a confirmed timebase. Numeric arrays with unsupported dimensions are shown without an import option. Cells, structs and character arrays are excluded.
 

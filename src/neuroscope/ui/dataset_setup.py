@@ -28,6 +28,7 @@ class DatasetSetupWizard(QDialog):
         self.resize(1050, 460)
         self.variables = variables
         profiles = profiles or {}
+        self.profiles = profiles
         self.configurations: tuple[VariableSetup, ...] = ()
         self.open_name: str | None = None
         layout = QVBoxLayout(self)
@@ -65,6 +66,19 @@ class DatasetSetupWizard(QDialog):
         first_supported = next(
             (i for i, item in enumerate(variables) if item.supported), None
         )
+        preferred_raw = next(
+            (
+                i for i, variable in enumerate(variables)
+                if variable.supported
+                and (
+                    profiles[variable.name].metadata.signal_kind
+                    if variable.name in profiles else suggested_kind(variable)
+                ) == "raw_voltage"
+            ),
+            None,
+        )
+        if preferred_raw is not None:
+            first_supported = preferred_raw
         for row, variable in enumerate(variables):
             profile: DatasetProfile | None = profiles.get(variable.name)
             metadata = profile.metadata if profile else None
@@ -172,6 +186,19 @@ class DatasetSetupWizard(QDialog):
         index = self.open_box.findData(previous)
         if index >= 0:
             self.open_box.setCurrentIndex(index)
+        else:
+            preferred = None
+            for variable in self.variables:
+                profile = self.profiles.get(variable.name)
+                signal_kind = (
+                    profile.metadata.signal_kind if profile is not None
+                    else suggested_kind(variable)
+                )
+                if variable.supported and signal_kind == "raw_voltage":
+                    preferred = variable.name
+                    break
+            if preferred is not None:
+                self.open_box.setCurrentIndex(self.open_box.findData(preferred))
 
     def accept(self):
         try:

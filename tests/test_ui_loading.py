@@ -128,6 +128,7 @@ def test_multichannel_selection_updates_stacked_plot_without_changing_time(
     window.display_channel_list.item(1).setCheckState(main_window_module.Qt.Unchecked)
 
     assert window.navigation_state.selected_channels == (0, 2)
+    assert window.channel_box.currentData() == 0
     assert (window.navigation_state.visible_window.start,
             window.navigation_state.visible_window.stop) == (2, 7)
     assert len(window.figure.axes) == 2
@@ -141,6 +142,28 @@ def test_multichannel_selection_updates_stacked_plot_without_changing_time(
     np.testing.assert_array_equal(
         window.figure.axes[1].lines[0].get_ydata(), values[2, 2:7]
     )
+
+
+def test_display_channels_remain_independent_from_analysis_target_and_tab_switching(
+    window, monkeypatch, tmp_path
+):
+    path = tmp_path / "selection.npy"
+    np.save(path, np.arange(3 * 20).reshape(3, 20))
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: ("Axis 0 (rows are channels)", True),
+    )
+    _open(window, monkeypatch, path)
+    window.channel_box.setCurrentIndex(window.channel_box.findData(2))
+    window.display_channel_list.item(1).setCheckState(Qt.Unchecked)
+    assert window.navigation_state.selected_channels == (0, 2)
+    assert window.channel_box.currentData() == 2
+    window.waveform_channel_box.setCurrentIndex(window.waveform_channel_box.findData(1))
+    window.workspace_tabs.setCurrentIndex(1)
+    assert window.sidebar_tabs.currentIndex() == 1
+    assert window.waveform_channel_box.currentData() == 1
+    assert window.channel_box.currentData() == 2
 
 
 def test_clear_channels_shows_empty_state_and_reset_restores_full_recording(
@@ -423,6 +446,10 @@ def test_collapsible_panels_resize_and_context_controls_preserve_state(window, a
     assert expanded_workspace.width() > 600
     assert expanded_workspace.height() > 400
     assert not window.operation_review_group.isChecked()
+    assert window.operation_review_group.isHidden()
+    assert window.profile_view.isHidden()
+    assert window.display_channel_list.maximumHeight() <= 100
+    assert window.display_channel_list.viewMode() == main_window_module.QListView.IconMode
 
     window.chat_history.setPlainText("conversation retained")
     window.assistant_toggle_button.click()
@@ -450,6 +477,59 @@ def test_collapsible_panels_resize_and_context_controls_preserve_state(window, a
     for index in range(window.workspace_tabs.count()):
         window.workspace_tabs.setCurrentIndex(index)
         assert window.sidebar_tabs.currentIndex() == index
+
+
+def test_dataset_properties_are_on_demand_and_keep_complete_metadata(
+    window, monkeypatch, tmp_path
+):
+    path = tmp_path / "properties.npy"
+    np.save(path, np.arange(20).reshape(2, 10))
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: ("Axis 0 (rows are channels)", True),
+    )
+    _open(window, monkeypatch, path)
+    assert window.profile_view.isHidden()
+    assert "properties" in window.dataset_summary_label.text()
+    assert "unknown" in window.dataset_summary_label.text()
+    dialogs = []
+    monkeypatch.setattr(
+        window,
+        "_show_details_dialog",
+        lambda title, details: dialogs.append((title, details)),
+    )
+    window._inspect_dataset_properties()
+    assert dialogs and dialogs[0][0] == "Dataset properties"
+    assert "Original shape: (2, 10)" in dialogs[0][1]
+    assert "Channels: 2" in dialogs[0][1]
+    window.operation_review.setPlainText("saved operation and warning details")
+    window._inspect_operation_details()
+    assert dialogs[-1] == (
+        "Analysis details and provenance",
+        "saved operation and warning details",
+    )
+
+
+def test_signal_canvas_tracks_available_width_after_resize(
+    window, monkeypatch, tmp_path, app
+):
+    path = tmp_path / "wide-view.npy"
+    np.save(path, np.arange(2 * 100, dtype=np.float64).reshape(2, 100))
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: ("Axis 0 (rows are channels)", True),
+    )
+    window.resize(1380, 820)
+    window.show()
+    _open(window, monkeypatch, path)
+    app.processEvents()
+    assert window.canvas.width() > 700
+    assert window.figure.get_figwidth() * window.figure.dpi == pytest.approx(
+        window.canvas.width(), abs=2
+    )
+    assert window.main_splitter.sizes()[1] > window.main_splitter.sizes()[0] * 2
 
 
 def test_quick_session_can_be_saved_as_reopenable_project(
