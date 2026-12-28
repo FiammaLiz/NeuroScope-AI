@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from .audio_visualization import EnvelopeConfig, SpectrogramConfig
 from .data_access import DatasetAccessError, DatasetRegistration, DatasetStore
 from .dataset_loading import PreparedDataset
 from .domain import DatasetProfile
@@ -77,6 +78,9 @@ class SignalSubplot:
     plot_id: str = field(default_factory=lambda: uuid4().hex)
     visible: bool = True
     representation: str = "trace"
+    position: str = "bottom"
+    config: SpectrogramConfig | EnvelopeConfig | None = None
+    associated_source_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.source_id:
@@ -89,12 +93,35 @@ class SignalSubplot:
             raise SignalSourceError("subplot channel_index must be a non-negative integer.")
         if not isinstance(self.window, SampleWindow):
             raise TypeError("subplot window must be a SampleWindow.")
-        if self.representation != "trace":
-            raise SignalSourceError("only ordinary time-series traces are supported.")
+        if self.representation not in {
+            "trace", "oscillogram", "spectrogram", "envelope", "imported_envelope"
+        }:
+            raise SignalSourceError("unsupported signal subplot representation.")
+        if self.position not in {"top", "bottom"}:
+            raise SignalSourceError("subplot position must be 'top' or 'bottom'.")
+        if self.representation == "spectrogram" and not isinstance(
+            self.config, SpectrogramConfig
+        ):
+            raise SignalSourceError("spectrogram plots require SpectrogramConfig.")
+        if self.representation == "envelope" and not isinstance(
+            self.config, EnvelopeConfig
+        ):
+            raise SignalSourceError("calculated envelopes require EnvelopeConfig.")
+        if self.representation == "imported_envelope" and not self.associated_source_id:
+            raise SignalSourceError(
+                "an imported envelope must retain its explicitly associated audio source."
+            )
 
     @classmethod
     def for_source(
-        cls, source: SignalSource, channel_index: int = 0
+        cls,
+        source: SignalSource,
+        channel_index: int = 0,
+        *,
+        representation: str = "trace",
+        position: str = "bottom",
+        config: SpectrogramConfig | EnvelopeConfig | None = None,
+        associated_source_id: str | None = None,
     ) -> SignalSubplot:
         """Create a full-recording plot after validating its channel."""
         if not 0 <= channel_index < source.channel_count:
@@ -103,6 +130,10 @@ class SignalSubplot:
             source_id=source.source_id,
             channel_index=channel_index,
             window=SampleWindow(0, source.sample_count),
+            representation=representation,
+            position=position,
+            config=config,
+            associated_source_id=associated_source_id,
         )
 
     def select_channel(self, channel_index: int, source: SignalSource) -> None:

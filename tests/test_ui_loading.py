@@ -182,7 +182,7 @@ def test_clear_channels_shows_empty_state_and_reset_restores_full_recording(
     window.clear_channels_button.click()
 
     assert window.navigation_state.selected_channels == ()
-    assert "No channels selected" in window.figure.axes[0].texts[0].get_text()
+    assert "No channels or independent plots selected" in window.figure.axes[0].texts[0].get_text()
 
     window.select_all_channels_button.click()
     window.figure.axes[0].set_xlim(5, 8)

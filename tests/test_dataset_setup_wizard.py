@@ -19,6 +19,7 @@ from neuroscope.mat_setup import (
     discover_mat_variables,
     suggested_kind,
 )
+from neuroscope.ui.context_help import ContextHelpButton
 from neuroscope.ui.dataset_setup import DatasetSetupWizard
 from neuroscope.ui.main_window import MainWindow
 
@@ -104,6 +105,22 @@ def test_wizard_prefers_configured_raw_neural_variable(tmp_path):
     savemat(path, {"MUAtraces": np.zeros(10), "neural_signal": np.zeros(10)})
     wizard = DatasetSetupWizard(discover_mat_variables(path))
     assert wizard.open_box.currentData() == "neural_signal"
+    wizard.close()
+
+
+def test_confirm_all_selected_marks_review_without_filling_unknown_metadata(app, tmp_path):
+    path = tmp_path / "signals.mat"
+    savemat(path, {"neural": np.arange(5), "audio": np.arange(7)})
+    wizard = DatasetSetupWizard(discover_mat_variables(path))
+    wizard.import_items[1].setCheckState(Qt.Checked)
+    wizard.confirm_all_button.click()
+    assert all(item.isChecked() for item in wizard.confirmations)
+    help_buttons = wizard.findChildren(ContextHelpButton)
+    assert help_buttons and help_buttons[0].accessibleName() == "Help: Metadata confirmation"
+    wizard.accept()
+    assert all(setup.confirmed for setup in wizard.configurations)
+    assert all(setup.sampling_rate_hz is None and setup.units is None for setup in wizard.configurations)
+    assert wizard.findChildren(type(wizard.confirmations[0]))
     wizard.close()
 
 

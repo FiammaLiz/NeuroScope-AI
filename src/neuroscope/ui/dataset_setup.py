@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from ..domain import DatasetProfile
 from ..mat_setup import SIGNAL_TYPES, MatVariable, VariableSetup, suggested_kind
+from .context_help import ContextHelpButton
 
 
 class DatasetSetupWizard(QDialog):
@@ -38,12 +40,28 @@ class DatasetSetupWizard(QDialog):
                 "Other selected variables remain available in this session."
             )
         )
-        layout.addWidget(
+        guidance = QHBoxLayout()
+        guidance.addWidget(
             QLabel(
                 "Names may suggest a signal type. Confirm metadata only after checking "
                 "the recording documentation. Leave unknown rates and units blank."
+            ),
+            1,
+        )
+        guidance.addWidget(
+            ContextHelpButton(
+                "Metadata confirmation",
+                "Confirmation records your review of populated metadata fields. It does not fill blank values: an empty sampling rate or unit remains unknown. Existing unchanged confirmations are reused; editing a field clears that row's confirmation.",
+                self,
             )
         )
+        self.confirm_all_button = QPushButton("Confirm all selected")
+        self.confirm_all_button.setToolTip(
+            "Mark populated metadata on selected variables as researcher-reviewed. Blank values remain unknown."
+        )
+        self.confirm_all_button.clicked.connect(self._confirm_all_selected)
+        guidance.addWidget(self.confirm_all_button)
+        layout.addLayout(guidance)
         self.table = QTableWidget(len(variables), 8)
         self.table.setHorizontalHeaderLabels(
             [
@@ -62,6 +80,22 @@ class DatasetSetupWizard(QDialog):
         self.table.setColumnCount(10)
         self.table.setHorizontalHeaderItem(8, QTableWidgetItem("Confirm metadata"))
         self.table.setHorizontalHeaderItem(9, QTableWidgetItem("Filtering description"))
+        header_help = {
+            0: "Include this numeric variable in the session's configured variable list.",
+            1: "MATLAB variable path/name as stored in the source file.",
+            2: "Original numeric array dimensions; arrays are not flattened except supported row/column vectors.",
+            3: "Numeric storage type reported by the loader.",
+            4: "A suggested signal type is editable and remains inferred until reviewed and confirmed.",
+            5: "Sampling rate is never inferred. Leave blank when it is not established by recording documentation.",
+            6: "For two-dimensional data, explicitly select the axis containing channels. One-dimensional data have no channel axis.",
+            7: "Physical units are never assumed. Leave blank when unknown.",
+            8: "Confirmation applies only to populated metadata; blank values remain unknown.",
+            9: "Record filtering only when established by available documentation or researcher review.",
+        }
+        for column, explanation in header_help.items():
+            header_item = self.table.horizontalHeaderItem(column)
+            if header_item is not None:
+                header_item.setToolTip(explanation)
         self.import_items: list[QTableWidgetItem] = []
         first_supported = next(
             (i for i, item in enumerate(variables) if item.supported), None
@@ -176,6 +210,11 @@ class DatasetSetupWizard(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _confirm_all_selected(self) -> None:
+        for row, item in enumerate(self.import_items):
+            if item.checkState() == Qt.Checked and item.flags() & Qt.ItemIsUserCheckable:
+                self.confirmations[row].setChecked(True)
 
     def _refresh_open_choices(self, *_args):
         previous = self.open_box.currentData()

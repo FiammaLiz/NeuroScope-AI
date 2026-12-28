@@ -25,7 +25,14 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -148,6 +155,14 @@ from ..assistant.privacy import scrub_sensitive_text
 from ..assistant.profiles import DEFAULT_PROFILE_ID, builtin_profiles
 from ..assistant.providers import OpenAIProvider
 from ..assistant.tools import AssistantApplicationState, AssistantToolService
+from ..audio_visualization import (
+    EnvelopeConfig,
+    EnvelopeResult,
+    SpectrogramConfig,
+    SpectrogramResult,
+    compute_envelope,
+    compute_spectrogram,
+)
 from ..data_access import DatasetAccessError, DatasetRegistration, DatasetStore
 from ..dataset_loading import (
     PreparedDataset,
@@ -177,6 +192,8 @@ from ..signal_sources import (
     SignalSourceRegistry,
     SignalSubplot,
 )
+from .audio_plot_dialog import AudioPlotChoice, AudioPlotDialog
+from .context_help import ContextHelpButton
 from .dataset_setup import DatasetSetupWizard
 from .interactive_preview import isi_preview, mua_preview, waveform_preview
 from .mua_export import export_mua_csv
@@ -629,11 +646,80 @@ class _FullRecordingToolbar(NavigationToolbar2QT):
         self._reset_callback()
 
 
+class _RobotAssistantButton(QPushButton):
+    """Original Qt-painted robot launcher; no downloaded artwork is required."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("floatingResearchAssistantButton")
+        self.setAccessibleName("Open Research Assistant")
+        self.setAccessibleDescription(
+            "Open the existing scientific research assistant chat window."
+        )
+        self.setToolTip(
+            "Open the non-modal research assistant. AI-proposed operations require explicit approval; direct manual analyses run on your action."
+        )
+        self.setFixedSize(82, 78)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        hovered = self.underMouse()
+        background = QColor("#dff2f2" if hovered else "#edf5f6")
+        border = QColor("#2d8792" if self.hasFocus() or hovered else "#a9c8cb")
+        center_x = self.width() / 2.0
+        painter.setPen(QPen(border, 1.6))
+        painter.setBrush(background)
+        painter.drawEllipse(12, 2, 58, 58)
+        painter.setPen(QPen(QColor("#397480"), 1.8))
+        painter.drawLine(int(center_x), 10, int(center_x), 16)
+        painter.setBrush(QColor("#6ab4b2"))
+        painter.drawEllipse(int(center_x) - 3, 5, 6, 6)
+        painter.setBrush(QColor("#f8fcfc"))
+        painter.drawRoundedRect(int(center_x) - 18, 17, 36, 29, 8, 8)
+        painter.setBrush(QColor("#397480"))
+        painter.setPen(QPen(QColor("#397480"), 1))
+        painter.drawEllipse(int(center_x) - 10, 26, 5, 5)
+        painter.drawEllipse(int(center_x) + 5, 26, 5, 5)
+        painter.drawLine(int(center_x) - 7, 38, int(center_x) + 7, 38)
+        painter.setPen(QColor("#285f69"))
+        painter.drawText(0, 63, self.width(), 15, Qt.AlignCenter, "Questions?")
+        if self.hasFocus():
+            painter.setPen(QPen(QColor("#238b98"), 1.4, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(1, 1, self.width() - 2, self.height() - 2, 9, 9)
+        painter.end()
+
+
+def _contextual_label(text: str, explanation: str, parent=None) -> QWidget:
+    """Build a compact label with a keyboard-accessible scientific help icon."""
+    container = QWidget(parent)
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(2)
+    label = QLabel(text, container)
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    layout.addWidget(ContextHelpButton(text, explanation, container))
+    container.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+    return container
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("NeuroScope AI — Neural Data Analysis")
         self.resize(1280, 800)
+        self.setStyleSheet(
+            "QPushButton, QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {"
+            "border: 1px solid #c8d5d8; border-radius: 7px; padding: 4px 7px;"
+            "background: #f8fafb; color: #26373b;}"
+            "QPushButton:hover, QComboBox:hover {background: #eaf3f4;}"
+            "QPushButton:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {"
+            "border: 1px solid #278894;}"
+            "QPushButton:disabled, QComboBox:disabled {color: #8a9699; background: #f0f2f3;}"
+        )
         self.active_dataset: PreparedDataset | None = None
         self.active_registration: DatasetRegistration | None = None
         self.navigation_state: NavigationState | None = None
@@ -683,6 +769,7 @@ class MainWindow(QMainWindow):
         self._view_generations = {
             "waveform": 0, "isi": 0, "mua": 0,
             "waveform_preview": 0, "mua_preview": 0, "detector_preview": 0,
+            "waveform_inspector": 0,
         }
         self._view_workers: list[tuple[QThread, _ViewWorker]] = []
         self.scientific_selection = ScientificSelectionState()
@@ -756,6 +843,14 @@ class MainWindow(QMainWindow):
         self._plot_channel_by_axis = {}
         self._plot_source_by_axis: dict[object, tuple[str, int, str | None]] = {}
         self._subplot_render_cache: dict[str, tuple[tuple[object, ...], RenderedSignal]] = {}
+        self._subplot_transform_cache: dict[
+            str, tuple[tuple[object, ...], SpectrogramResult | EnvelopeResult]
+        ] = {}
+        self._subplot_transform_errors: dict[str, tuple[tuple[object, ...], str]] = {}
+        self._subplot_transform_pending: dict[str, tuple[object, ...]] = {}
+        self._waveform_inspector_cursor: tuple[str, int, int] | None = None
+        self._waveform_inspector_data: dict[str, object] | None = None
+        self._waveform_inspector_pinned = False
         self._cursor_lines = {}
         self._event_scatters = {}
         self._scatter_events = {}
@@ -788,6 +883,10 @@ class MainWindow(QMainWindow):
         self._detector_preview_timer.setSingleShot(True)
         self._detector_preview_timer.setInterval(140)
         self._detector_preview_timer.timeout.connect(self._start_detector_preview)
+        self._waveform_inspector_timer = QTimer(self)
+        self._waveform_inspector_timer.setSingleShot(True)
+        self._waveform_inspector_timer.setInterval(70)
+        self._waveform_inspector_timer.timeout.connect(self._start_cursor_inspector)
         self._build_ui()
         self._refresh_literature_libraries()
         self._update_assistant_provider_status()
@@ -899,6 +998,25 @@ class MainWindow(QMainWindow):
         signal_plot_actions.addWidget(self.add_signal_plot_button)
         signal_plot_actions.addWidget(self.remove_signal_plot_button)
         left_layout.addLayout(signal_plot_actions)
+        subplot_actions = QHBoxLayout()
+        self.configure_signal_plot_button = QPushButton("Configure view")
+        self.configure_signal_plot_button.setToolTip(
+            "Change the selected plot's representation or display parameters."
+        )
+        self.configure_signal_plot_button.setEnabled(False)
+        self.configure_signal_plot_button.clicked.connect(self._configure_selected_signal_subplot)
+        self.move_signal_plot_up_button = QPushButton("Move up")
+        self.move_signal_plot_up_button.setToolTip("Move the selected subplot toward the top of the workspace.")
+        self.move_signal_plot_up_button.setEnabled(False)
+        self.move_signal_plot_up_button.clicked.connect(lambda: self._move_selected_signal_subplot(-1))
+        self.move_signal_plot_down_button = QPushButton("Move down")
+        self.move_signal_plot_down_button.setToolTip("Move the selected subplot toward the bottom of the workspace.")
+        self.move_signal_plot_down_button.setEnabled(False)
+        self.move_signal_plot_down_button.clicked.connect(lambda: self._move_selected_signal_subplot(1))
+        subplot_actions.addWidget(self.configure_signal_plot_button)
+        subplot_actions.addWidget(self.move_signal_plot_up_button)
+        subplot_actions.addWidget(self.move_signal_plot_down_button)
+        left_layout.addLayout(subplot_actions)
         subplot_channel_row = QHBoxLayout()
         subplot_channel_row.addWidget(QLabel("Selected plot channel"))
         self.subplot_channel_box = QComboBox()
@@ -913,6 +1031,13 @@ class MainWindow(QMainWindow):
         self.confirm_sampling_rate_button = QPushButton("Confirm rate…")
         self.confirm_sampling_rate_button.clicked.connect(self._confirm_sampling_rate_from_ui)
         sampling_row.addWidget(self.sampling_rate_status_label, 1)
+        sampling_row.addWidget(
+            ContextHelpButton(
+                "Sampling rate",
+                "A sampling rate is confirmed only after you enter a value supported by the recording documentation. Without confirmation, time coordinates remain sample indices.",
+                self,
+            )
+        )
         sampling_row.addWidget(self.confirm_sampling_rate_button)
         self.dataset_properties_button = QPushButton("Properties…")
         self.dataset_properties_button.setToolTip("Inspect complete dataset metadata and validation details.")
@@ -1025,23 +1150,61 @@ class MainWindow(QMainWindow):
         self.operation_review.setReadOnly(True)
         self.operation_review.setPlaceholderText("Prepare an operation to review its inputs and warnings.")
         detector_layout = self.detector_controls_layout
-        detector_layout.addWidget(QLabel("Channel")); detector_layout.addWidget(self.channel_box)
-        detector_layout.addWidget(QLabel("Detector")); detector_layout.addWidget(self.detector_box)
+        detector_layout.addWidget(
+            _contextual_label(
+                "Channel",
+                "Channel numbers are zero-based in the original recording. Detection runs on one selected channel.",
+                self,
+            )
+        )
+        detector_layout.addWidget(self.channel_box)
+        detector_layout.addWidget(
+            _contextual_label(
+                "Detector",
+                "The negative MAD detector and signed-peak detector use different noise estimators, threshold semantics, and peak rules.",
+                self,
+            )
+        )
+        detector_layout.addWidget(self.detector_box)
         detector_layout.addWidget(self.detector_explanation)
         self.negative_controls = QWidget()
         negative_layout = QVBoxLayout(self.negative_controls)
         negative_layout.setContentsMargins(0, 0, 0, 0)
-        negative_layout.addWidget(QLabel("threshold_sd (negative MAD multiplier; dimensionless)"))
+        negative_layout.addWidget(
+            _contextual_label(
+                "threshold_sd (negative MAD multiplier; dimensionless)",
+                "The existing detector uses a median-centered MAD noise estimate and detects negative interior local minima. This multiplier is dimensionless; it is not an amplitude value.",
+                self,
+            )
+        )
         negative_layout.addWidget(self.threshold)
         detector_layout.addWidget(self.negative_controls)
         self.signed_controls = QWidget()
         signed_layout = QVBoxLayout(self.signed_controls)
         signed_layout.setContentsMargins(0, 0, 0, 0)
-        signed_layout.addWidget(QLabel("Signed-peak threshold mode"))
+        signed_layout.addWidget(
+            _contextual_label(
+                "Signed-peak threshold mode",
+                "Absolute mode uses a signed threshold in signal units. Noise-multiplier mode estimates uncentered median absolute amplitude and applies a signed multiplier.",
+                self,
+            )
+        )
         signed_layout.addWidget(self.signed_mode_box)
-        signed_layout.addWidget(QLabel("Signed parameter (signal units for absolute mode; dimensionless for multiplier)"))
+        signed_layout.addWidget(
+            _contextual_label(
+                "Signed parameter (signal units for absolute mode; dimensionless for multiplier)",
+                "Positive selects positive-going peaks, negative selects negative-going peaks, and zero produces no detections. The value's units depend on the selected mode.",
+                self,
+            )
+        )
         signed_layout.addWidget(self.signed_threshold)
-        signed_layout.addWidget(QLabel("Noise override (amplitude units; absolute mode only)"))
+        signed_layout.addWidget(
+            _contextual_label(
+                "Noise override (amplitude units; absolute mode only)",
+                "When supplied in absolute-threshold mode, this value controls the strict amplitude cap. It does not change the supplied threshold. Leave blank to use the source estimator.",
+                self,
+            )
+        )
         signed_layout.addWidget(self.noise_override)
         signed_layout.addWidget(self.polarity_label)
         detector_layout.addWidget(self.signed_controls)
@@ -1257,6 +1420,7 @@ class MainWindow(QMainWindow):
             widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             form.addWidget(field_label, row, 0)
             form.addWidget(widget, row, 1)
+            form.addWidget(ContextHelpButton(label, help_text, self), row, 2)
         form.setColumnStretch(0, 1)
         form.setColumnStretch(1, 1)
         mua_layout.addLayout(form)
@@ -1446,11 +1610,31 @@ class MainWindow(QMainWindow):
         self.signal_content_splitter.addWidget(signal_plot_widget)
         self.waveform_inspector_panel = QWidget()
         inspector_layout = QVBoxLayout(self.waveform_inspector_panel)
+        inspector_controls = QHBoxLayout()
+        self.waveform_inspector_pre = QDoubleSpinBox()
+        self.waveform_inspector_pre.setRange(0, 10_000_000)
+        self.waveform_inspector_pre.setValue(1.0)
+        self.waveform_inspector_post = QDoubleSpinBox()
+        self.waveform_inspector_post.setRange(0, 10_000_000)
+        self.waveform_inspector_post.setValue(2.0)
+        self.waveform_inspector_units = QComboBox()
+        self.waveform_inspector_units.addItem("Milliseconds", "milliseconds")
+        self.waveform_inspector_units.addItem("Samples", "samples")
+        self.waveform_inspector_pin = QCheckBox("Pin preview")
+        self.waveform_inspector_pin.toggled.connect(self._on_inspector_pin_changed)
+        inspector_controls.addWidget(QLabel("Pre"))
+        inspector_controls.addWidget(self.waveform_inspector_pre)
+        inspector_controls.addWidget(QLabel("Post"))
+        inspector_controls.addWidget(self.waveform_inspector_post)
+        inspector_controls.addWidget(self.waveform_inspector_units)
+        inspector_controls.addWidget(self.waveform_inspector_pin)
+        inspector_layout.addLayout(inspector_controls)
         self.waveform_inspector_status = QLabel("Move the signal cursor to inspect a waveform segment.")
         inspector_layout.addWidget(self.waveform_inspector_status)
         self.waveform_inspector_figure = Figure(figsize=(4, 3))
         self.waveform_inspector_canvas = FigureCanvasQTAgg(self.waveform_inspector_figure)
         inspector_layout.addWidget(self.waveform_inspector_canvas, 1)
+        self.waveform_inspector_panel.setMaximumWidth(380)
         self.waveform_inspector_panel.setVisible(False)
         self.signal_content_splitter.addWidget(self.waveform_inspector_panel)
         self.signal_content_splitter.setStretchFactor(0, 3)
@@ -1460,6 +1644,9 @@ class MainWindow(QMainWindow):
 
         self.snap_to_event_check.toggled.connect(self._on_cursor_mode_changed)
         self.interval_select_button.toggled.connect(self._on_interval_mode_changed)
+        self.waveform_inspector_pre.valueChanged.connect(self._schedule_cursor_inspector)
+        self.waveform_inspector_post.valueChanged.connect(self._schedule_cursor_inspector)
+        self.waveform_inspector_units.currentIndexChanged.connect(self._on_inspector_units_changed)
 
         waveform_page = QWidget(); waveform_layout = QVBoxLayout(waveform_page)
         waveform_controls = QHBoxLayout()
@@ -1488,7 +1675,15 @@ class MainWindow(QMainWindow):
             ("Post-spike", self.waveform_post_samples),
             ("Units", self.waveform_window_units),
         ):
-            waveform_controls.addWidget(QLabel(label)); waveform_controls.addWidget(widget)
+            help_text = {
+                "Channel": "Select the channel whose latest compatible detection supplies events.",
+                "Number of spikes": "When fewer than all events are shown, a fixed-seed subset is selected for reproducible display.",
+                "Pre-spike": "Samples included before each detector event. Millisecond conversion requires a confirmed sampling rate; incomplete boundary windows are excluded.",
+                "Post-spike": "Samples included after each detector event. Millisecond conversion requires a confirmed sampling rate; incomplete boundary windows are excluded.",
+                "Units": "Sample units work without a confirmed rate. Milliseconds are converted only from confirmed sampling-rate metadata.",
+            }[label]
+            waveform_controls.addWidget(_contextual_label(label, help_text, self))
+            waveform_controls.addWidget(widget)
         for widget in (self.waveform_show_individual, self.waveform_show_mean, self.waveform_show_std):
             waveform_controls.addWidget(widget)
             widget.show()
@@ -1509,7 +1704,14 @@ class MainWindow(QMainWindow):
         isi_page = QWidget(); isi_layout = QVBoxLayout(isi_page)
         isi_controls = QHBoxLayout()
         self.isi_channel_box = QComboBox()
-        isi_controls.addWidget(QLabel("Channel")); isi_controls.addWidget(self.isi_channel_box)
+        isi_controls.addWidget(
+            _contextual_label(
+                "Channel",
+                "ISI values are calculated from all events in the latest compatible detection for this channel.",
+                self,
+            )
+        )
+        isi_controls.addWidget(self.isi_channel_box)
         self.isi_group_box = QComboBox()
         self.isi_group_box.setVisible(False)
         self.isi_histogram_bins = QSpinBox(); self.isi_histogram_bins.setRange(1, 500); self.isi_histogram_bins.setValue(50)
@@ -1523,8 +1725,24 @@ class MainWindow(QMainWindow):
         self.isi_log_scale = QCheckBox("Log count axis")
         self.isi_bin_width_label = QLabel("Bin width (samples)")
         self.isi_max_interval_label = QLabel("Maximum displayed interval (samples)")
-        isi_controls.addWidget(self.isi_bin_width_label); isi_controls.addWidget(self.isi_bin_width)
-        isi_controls.addWidget(self.isi_max_interval_label); isi_controls.addWidget(self.isi_max_display_interval)
+        self.isi_bin_width_label.setText("Bin width")
+        self.isi_max_interval_label.setText("Maximum displayed interval")
+        isi_controls.addWidget(
+            _contextual_label(
+                "Bin width",
+                "Histogram bin width is expressed in samples until a confirmed sampling rate is available, then in milliseconds.",
+                self,
+            )
+        )
+        isi_controls.addWidget(self.isi_bin_width)
+        isi_controls.addWidget(
+            _contextual_label(
+                "Maximum displayed interval",
+                "Optional display limit for the histogram. It does not remove events from the stored detection.",
+                self,
+            )
+        )
+        isi_controls.addWidget(self.isi_max_display_interval)
         isi_controls.addWidget(self.isi_log_scale)
         isi_layout.addLayout(isi_controls)
         self.isi_preview_status = QLabel("No compatible detections for this channel.")
@@ -1897,11 +2115,7 @@ class MainWindow(QMainWindow):
         assistant_dialog_layout.addWidget(assistant_panel, 1)
         self.assistant_dialog.finished.connect(self._on_assistant_dialog_finished)
 
-        self.assistant_floating_button = QPushButton("Research Assistant")
-        self.assistant_floating_button.setObjectName("floatingResearchAssistantButton")
-        self.assistant_floating_button.setToolTip(
-            "Open the non-modal research assistant. AI-proposed operations require explicit approval; direct manual analyses run on your action."
-        )
+        self.assistant_floating_button = _RobotAssistantButton()
         self.assistant_floating_button.clicked.connect(self._open_assistant_window)
         self.assistant_toggle_button = self.assistant_floating_button
         self.workspace_surface = QWidget()
@@ -2076,7 +2290,12 @@ class MainWindow(QMainWindow):
                 except SignalSourceError:
                     continue
                 plot_item = QTreeWidgetItem(
-                    [f"{source.label} · Channel {subplot.channel_index}"]
+                    [
+                        (
+                            f"{source.label} · Ch {subplot.channel_index} · "
+                            f"{subplot.representation}"
+                        )
+                    ]
                 )
                 plot_item.setData(0, Qt.UserRole, subplot.plot_id)
                 plot_item.setData(0, Qt.UserRole + 1, "subplot")
@@ -2112,13 +2331,14 @@ class MainWindow(QMainWindow):
         kind = current.data(0, Qt.UserRole + 1) if current is not None else None
         is_subplot = kind == "subplot"
         self.remove_signal_plot_button.setEnabled(is_subplot)
+        self.configure_signal_plot_button.setEnabled(is_subplot)
+        self.move_signal_plot_up_button.setEnabled(is_subplot)
+        self.move_signal_plot_down_button.setEnabled(is_subplot)
         self.add_signal_plot_button.setEnabled(
             self.active_dataset is not None
             and (kind in {"variable", "subplot"} or not self._mat_setups)
         )
-        self.add_signal_plot_button.setText(
-            "Add channel plot" if is_subplot else "Add to plots"
-        )
+        self.add_signal_plot_button.setText("Add channel plot" if is_subplot else "Add to plots")
         self.subplot_channel_box.blockSignals(True)
         self.subplot_channel_box.clear()
         if is_subplot:
@@ -2172,6 +2392,8 @@ class MainWindow(QMainWindow):
             return
         subplot.select_channel(int(channel), source)
         self._subplot_render_cache.pop(subplot.plot_id, None)
+        self._subplot_transform_cache.pop(subplot.plot_id, None)
+        self._subplot_transform_errors.pop(subplot.plot_id, None)
         current.setText(0, f"{source.label} · Channel {subplot.channel_index}")
         self._redraw_navigation_view()
 
@@ -2198,6 +2420,17 @@ class MainWindow(QMainWindow):
                 )
             else:
                 raise ValueError("Load a dataset before adding a signal plot.")
+            if kind == "variable" and source.profile.metadata.signal_kind == "audio":
+                dialog = AudioPlotDialog(
+                    source,
+                    tuple(self.signal_sources.values()),
+                    self,
+                )
+                if dialog.exec() != QDialog.Accepted:
+                    return
+                choices = dialog.choices()
+                self._add_audio_plot_choices(choices)
+                return
             used_channels = {
                 plot.channel_index
                 for plot in self.signal_subplots
@@ -2207,7 +2440,12 @@ class MainWindow(QMainWindow):
                 (index for index in range(source.channel_count) if index not in used_channels),
                 0,
             )
-            subplot = SignalSubplot.for_source(source, channel)
+            position = (
+                "top"
+                if source.profile.metadata.signal_kind in {"audio", "behavioral"}
+                else "bottom"
+            )
+            subplot = SignalSubplot.for_source(source, channel, position=position)
             self.signal_subplots.append(subplot)
             self._refresh_dataset_explorer()
             for index in range(self.dataset_explorer.topLevelItemCount()):
@@ -2220,6 +2458,135 @@ class MainWindow(QMainWindow):
             self._redraw_navigation_view()
         except (StopIteration, OSError, ValueError, SignalSourceError) as exc:
             QMessageBox.warning(self, "Signal plot unavailable", str(exc))
+
+    def _add_audio_plot_choices(self, choices: tuple[AudioPlotChoice, ...]) -> None:
+        """Add explicitly configured audio representations without changing analysis focus."""
+        for choice in choices:
+            source = self.signal_sources.get(choice.source_id)
+            if not 0 <= choice.channel_index < source.channel_count:
+                raise SignalSourceError("selected representation channel is outside its source.")
+            subplot = SignalSubplot.for_source(
+                source,
+                choice.channel_index,
+                representation=choice.representation,
+                position=choice.position,
+                config=choice.config,
+                associated_source_id=choice.associated_source_id,
+            )
+            subplot.window = SampleWindow(choice.sample_start, choice.sample_stop)
+            self.signal_subplots.append(subplot)
+        self._refresh_dataset_explorer()
+        self._redraw_navigation_view()
+
+    def _selected_signal_subplot(self) -> SignalSubplot | None:
+        current = self.dataset_explorer.currentItem()
+        if current is None or current.data(0, Qt.UserRole + 1) != "subplot":
+            return None
+        plot_id = current.data(0, Qt.UserRole)
+        return next((item for item in self.signal_subplots if item.plot_id == plot_id), None)
+
+    def _move_selected_signal_subplot(self, direction: int) -> None:
+        subplot = self._selected_signal_subplot()
+        if subplot is None:
+            return
+        same_position = [item for item in self.signal_subplots if item.position == subplot.position]
+        index = same_position.index(subplot)
+        target = max(0, min(len(same_position) - 1, index + direction))
+        if target == index:
+            if direction < 0:
+                subplot.position = "top"
+            elif direction > 0:
+                subplot.position = "bottom"
+        else:
+            same_position.pop(index)
+            same_position.insert(target, subplot)
+            # Keep the canonical list in the same visible ordering.
+            ordered_ids = {item.plot_id: order for order, item in enumerate(same_position)}
+            subset = [item for item in self.signal_subplots if item.position == subplot.position]
+            subset.sort(key=lambda item: ordered_ids[item.plot_id])
+            iterator = iter(subset)
+            self.signal_subplots = [next(iterator) if item.position == subplot.position else item for item in self.signal_subplots]
+        self._redraw_navigation_view()
+
+    def _configure_selected_signal_subplot(self) -> None:
+        subplot = self._selected_signal_subplot()
+        if subplot is None:
+            return
+        try:
+            source = self.signal_sources.get(subplot.source_id)
+            audio_source = source
+            if subplot.representation == "imported_envelope" and subplot.associated_source_id:
+                audio_source = self.signal_sources.get(subplot.associated_source_id)
+            if audio_source.profile.metadata.signal_kind != "audio":
+                QMessageBox.information(
+                    self, "View configuration", "Use the selected plot's channel control for this signal representation."
+                )
+                return
+            dialog = AudioPlotDialog(audio_source, tuple(self.signal_sources.values()), self)
+            dialog.position_box.setCurrentIndex(dialog.position_box.findData(subplot.position))
+            dialog.channel_box.setValue(
+                subplot.channel_index if source.source_id == audio_source.source_id else dialog.channel_box.value()
+            )
+            if subplot.representation == "imported_envelope":
+                method_index = dialog.envelope_method.findData("imported")
+                if method_index >= 0:
+                    dialog.envelope_method.setCurrentIndex(method_index)
+                    dialog.imported_envelope_box.setCurrentIndex(
+                        dialog.imported_envelope_box.findData(source.source_id)
+                    )
+                    dialog.imported_channel_box.setCurrentIndex(
+                        dialog.imported_channel_box.findData(subplot.channel_index)
+                    )
+            elif subplot.representation == "envelope" and isinstance(subplot.config, EnvelopeConfig):
+                dialog.envelope_method.setCurrentIndex(
+                    dialog.envelope_method.findData(subplot.config.method)
+                )
+                dialog.envelope_window_unit.setCurrentIndex(
+                    dialog.envelope_window_unit.findData(subplot.config.window_unit)
+                )
+                dialog.envelope_window_size.setValue(subplot.config.window_size)
+                dialog.hilbert_smoothing.setValue(subplot.config.smoothing_samples)
+            elif subplot.representation == "spectrogram" and isinstance(subplot.config, SpectrogramConfig):
+                dialog.spectrogram_check.setChecked(True)
+                dialog.window_type.setCurrentIndex(dialog.window_type.findData(subplot.config.window_type))
+                dialog.window_unit.setCurrentIndex(dialog.window_unit.findData(subplot.config.window_unit))
+                dialog.window_size.setValue(subplot.config.window_size)
+                dialog.window_overlap.setValue(subplot.config.overlap_percent)
+                dialog.fft_length.setValue(subplot.config.fft_length or 0)
+                dialog.frequency_min.setValue(subplot.config.minimum_frequency_hz)
+                if subplot.config.maximum_frequency_hz is not None:
+                    dialog.frequency_max.setValue(subplot.config.maximum_frequency_hz)
+                dialog.quantity.setCurrentIndex(dialog.quantity.findData(subplot.config.quantity))
+                dialog.scale.setCurrentIndex(dialog.scale.findData(subplot.config.scale))
+            dialog.sample_start.setValue(min(subplot.window.start, dialog.sample_start.maximum()))
+            dialog.sample_stop.setValue(
+                min(max(subplot.window.stop, dialog.sample_start.value() + 1), dialog.sample_stop.maximum())
+            )
+            if dialog.exec() != QDialog.Accepted:
+                return
+            choices = dialog.choices()
+        except (SignalSourceError, StopIteration, TypeError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "View configuration unavailable", str(exc))
+            return
+        current_index = self.signal_subplots.index(subplot)
+        self.signal_subplots.pop(current_index)
+        added: list[SignalSubplot] = []
+        for choice in choices:
+            item_source = self.signal_sources.get(choice.source_id)
+            item = SignalSubplot.for_source(
+                item_source,
+                choice.channel_index,
+                representation=choice.representation,
+                position=choice.position,
+                config=choice.config,
+                associated_source_id=choice.associated_source_id,
+            )
+            item.window = SampleWindow(choice.sample_start, choice.sample_stop)
+            added.append(item)
+        self.signal_subplots[current_index:current_index] = added
+        self._subplot_transform_cache.pop(subplot.plot_id, None)
+        self._refresh_dataset_explorer()
+        self._redraw_navigation_view()
 
     def _remove_selected_signal_subplot(self) -> None:
         current = self.dataset_explorer.currentItem()
@@ -2234,6 +2601,8 @@ class MainWindow(QMainWindow):
             return
         self.signal_subplots.remove(removed)
         self._subplot_render_cache.pop(removed.plot_id, None)
+        self._subplot_transform_cache.pop(removed.plot_id, None)
+        self._subplot_transform_errors.pop(removed.plot_id, None)
         self._refresh_dataset_explorer()
         self._redraw_navigation_view()
 
@@ -2574,6 +2943,13 @@ class MainWindow(QMainWindow):
             cursor_sample_index=sample_index,
             selected_event_id=selected_event,
         )
+        if self.active_registration is not None:
+            self._waveform_inspector_cursor = (
+                self.active_registration.dataset.dataset_id,
+                channel_index,
+                sample_index,
+            )
+            self._schedule_cursor_inspector()
 
     def _on_plot_button_press(self, event) -> None:
         channel_index = self._plot_channel_by_axis.get(event.inaxes)
@@ -2955,10 +3331,149 @@ class MainWindow(QMainWindow):
     def _toggle_waveform_inspector(self, visible: bool) -> None:
         self.waveform_inspector_panel.setVisible(visible)
         if visible:
-            self._schedule_waveform_preview()
+            self._schedule_cursor_inspector()
+
+    def _on_inspector_pin_changed(self, pinned: bool) -> None:
+        self._waveform_inspector_pinned = bool(pinned)
+        if not pinned:
+            self._schedule_cursor_inspector()
+
+    def _on_inspector_units_changed(self, _index: int) -> None:
+        is_milliseconds = self.waveform_inspector_units.currentData() == "milliseconds"
+        suffix = " ms" if is_milliseconds else " samples"
+        self.waveform_inspector_pre.setSuffix(suffix)
+        self.waveform_inspector_post.setSuffix(suffix)
+        self._schedule_cursor_inspector()
+
+    def _schedule_cursor_inspector(self, *_args) -> None:
+        if self.waveform_inspector_panel.isHidden():
+            return
+        if self._waveform_inspector_cursor is None:
+            self.waveform_inspector_status.setText(
+                "Move the signal cursor to inspect a cursor-centered segment."
+            )
+            return
+        if self._waveform_inspector_pinned and self._waveform_inspector_data is not None:
+            return
+        dataset_id, _channel, _sample = self._waveform_inspector_cursor
+        if (
+            self.active_registration is None
+            or self.active_registration.dataset.dataset_id != dataset_id
+        ):
+            self.waveform_inspector_status.setText(
+                "The selected source is no longer active. Move the cursor in the active neural plot."
+            )
+            return
+        self._view_generations["waveform_inspector"] += 1
+        self.waveform_inspector_status.setText("Reading original signal samples…")
+        self._waveform_inspector_timer.start()
+
+    def _start_cursor_inspector(self) -> None:
+        cursor = self._waveform_inspector_cursor
+        registration = self.active_registration
+        if cursor is None or registration is None or self.waveform_inspector_panel.isHidden():
+            return
+        dataset_id, channel_index, center = cursor
+        if registration.dataset.dataset_id != dataset_id:
+            return
+        if self.waveform_inspector_units.currentData() == "milliseconds":
+            if self.active_dataset is None:
+                return
+            rate_entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+            if rate_entry.status is not MetadataStatus.CONFIRMED or rate_entry.value is None:
+                self._render_cursor_inspector_message(
+                    "Millisecond windows require a confirmed sampling rate. Select sample units or confirm the rate."
+                )
+                return
+            rate = float(rate_entry.value)
+            pre = math.floor(self.waveform_inspector_pre.value() * rate / 1000.0 + 0.5)
+            post = math.floor(self.waveform_inspector_post.value() * rate / 1000.0 + 0.5)
+        else:
+            rate_entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
+            rate = (
+                float(rate_entry.value)
+                if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
+                else None
+            )
+            pre = math.floor(self.waveform_inspector_pre.value() + 0.5)
+            post = math.floor(self.waveform_inspector_post.value() + 0.5)
+        sample_count = registration.sample_count
+        start = max(0, center - pre)
+        stop = min(sample_count, center + post + 1)
+        if stop <= start:
+            self._render_cursor_inspector_message("The selected cursor interval is empty.")
+            return
+        reference = registration.reference(
+            (channel_index,), SampleInterval(start=start, stop=stop)
+        )
+        clipped = start != center - pre or stop != center + post + 1
+
+        def task():
+            data = self.dataset_store.resolve(reference)
+            values = data.channels[0].samples
+            sample_indices = np.arange(start, stop, dtype=np.int64)
+            return {
+                "dataset_id": dataset_id,
+                "channel_index": channel_index,
+                "center_sample": center,
+                "sample_indices": sample_indices,
+                "values": values,
+                "sampling_rate_hz": rate,
+                "clipped": clipped,
+                "start": start,
+                "stop": stop,
+            }
+
+        self._start_view_worker("waveform_inspector", task)
+
+    def _render_cursor_inspector_message(self, message: str) -> None:
+        self.waveform_inspector_figure.clear()
+        axis = self.waveform_inspector_figure.add_subplot(111)
+        axis.text(0.5, 0.5, message, ha="center", va="center", wrap=True, transform=axis.transAxes)
+        axis.set_axis_off()
+        self.waveform_inspector_canvas.draw_idle()
+        self.waveform_inspector_status.setText(message)
+
+    def _render_cursor_inspector(self, result: dict[str, object]) -> None:
+        if (
+            self.active_registration is None
+            or result.get("dataset_id") != self.active_registration.dataset.dataset_id
+        ):
+            return
+        self._waveform_inspector_data = result
+        indices = np.asarray(result["sample_indices"])
+        values = np.asarray(result["values"])
+        center = int(result["center_sample"])
+        rate = result.get("sampling_rate_hz")
+        offsets = indices - center
+        x_values = offsets / float(rate) if rate is not None else offsets
+        self.waveform_inspector_figure.clear()
+        axis = self.waveform_inspector_figure.add_subplot(111)
+        axis.plot(x_values, values, linewidth=0.85, color="tab:blue")
+        axis.axvline(0, color="tab:orange", linewidth=0.9, linestyle="--")
+        metadata = self.active_dataset.exploration.summary.metadata
+        units = metadata["units"]
+        unit_text = (
+            f"{units.value} [{units.status.value}]"
+            if units.value is not None and units.status is not MetadataStatus.UNKNOWN
+            else "unknown units"
+        )
+        axis.set_ylabel(f"Amplitude ({unit_text})")
+        axis.set_xlabel("Time relative to cursor (s)" if rate is not None else "Sample offset from cursor")
+        axis.set_title(
+            f"Cursor segment · Channel {result['channel_index']} · original sample {center}",
+            loc="left", fontsize=8,
+        )
+        self.waveform_inspector_canvas.draw_idle()
+        clip_text = " · clipped at recording boundary" if result.get("clipped") else ""
+        suffix = f" · t={center / float(rate):.6g} s (relative to sample 0)" if rate is not None else ""
+        self.waveform_inspector_status.setText(
+            f"Original signal · samples [{result['start']}, {result['stop']}){suffix}{clip_text}"
+        )
 
     def _on_cursor_mode_changed(self, _checked: bool) -> None:
         self._schedule_waveform_preview()
+        self._schedule_cursor_inspector()
 
     def _schedule_waveform_preview(self) -> None:
         if not hasattr(self, "waveform_preview_status"):
@@ -3400,6 +3915,7 @@ class MainWindow(QMainWindow):
             self._view_generations[name] += 1
         self._detector_preview_timer.stop()
         self._waveform_preview_timer.stop()
+        self._waveform_inspector_timer.stop()
         self._mua_preview_timer.stop()
         self._mua_view_timer.stop()
         self._detector_preview_data = None
@@ -3726,6 +4242,8 @@ class MainWindow(QMainWindow):
             self.signal_sources.clear()
             self.signal_subplots.clear()
             self._subplot_render_cache.clear()
+            self._subplot_transform_cache.clear()
+            self._subplot_transform_errors.clear()
         elif registered_source is None:
             try:
                 current_source = self.signal_sources.get(prepared.profile.dataset_id)
@@ -3779,6 +4297,26 @@ class MainWindow(QMainWindow):
 
         self.active_dataset = prepared
         self.active_registration = registration
+        self._waveform_inspector_cursor = None
+        self._waveform_inspector_data = None
+        self._waveform_inspector_pinned = False
+        self.waveform_inspector_pin.blockSignals(True)
+        self.waveform_inspector_pin.setChecked(False)
+        self.waveform_inspector_pin.blockSignals(False)
+        confirmed_inspector_rate = summary.metadata["sampling_rate_hz"]
+        inspector_unit = (
+            "milliseconds"
+            if confirmed_inspector_rate.status is MetadataStatus.CONFIRMED
+            and confirmed_inspector_rate.value is not None
+            else "samples"
+        )
+        self.waveform_inspector_units.setCurrentIndex(
+            self.waveform_inspector_units.findData(inspector_unit)
+        )
+        self.waveform_inspector_pre.setSuffix(" ms" if inspector_unit == "milliseconds" else " samples")
+        self.waveform_inspector_post.setSuffix(" ms" if inspector_unit == "milliseconds" else " samples")
+        self.waveform_inspector_pre.setValue(1.0 if inspector_unit == "milliseconds" else 30.0)
+        self.waveform_inspector_post.setValue(2.0 if inspector_unit == "milliseconds" else 60.0)
         self._refresh_dataset_explorer()
         if self.store is not None:
             try:
@@ -4100,13 +4638,12 @@ class MainWindow(QMainWindow):
         if dataset is None or navigation is None or registration is None:
             return
         self.statusBar().clearMessage()
-
         summary = dataset.exploration.summary
-        x_label, y_label = plot_axis_labels(summary)
-        rate = summary.metadata["sampling_rate_hz"]
-        confirmed_rate = (
-            float(rate.value)
-            if x_label.startswith("Time") and rate.value is not None
+        active_x_label, active_y_label = plot_axis_labels(summary)
+        rate_entry = summary.metadata["sampling_rate_hz"]
+        active_rate = (
+            float(rate_entry.value)
+            if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
             else None
         )
         window = navigation.visible_window
@@ -4125,13 +4662,11 @@ class MainWindow(QMainWindow):
             else:
                 channel_window = (
                     self._axis_windows.get(channel_index, window)
-                    if self._independent_axis_mode
-                    else window
+                    if self._independent_axis_mode else window
                 )
                 self._axis_windows[channel_index] = channel_window
-            if self._render_windows.get(channel_index) != (
-                channel_window.start, channel_window.stop, plot_width
-            ):
+            render_key = (channel_window.start, channel_window.stop, plot_width)
+            if self._render_windows.get(channel_index) != render_key:
                 self._render_cache[channel_index] = render_exploration_signal(
                     dataset.exploration,
                     channel_index=channel_index,
@@ -4139,16 +4674,23 @@ class MainWindow(QMainWindow):
                     stop_sample=channel_window.stop,
                     pixel_width=plot_width,
                 )
-                self._render_windows[channel_index] = (
-                    channel_window.start, channel_window.stop, plot_width
-                )
-        self._render_cache_key = (
-            id(dataset),
-            tuple(
-                (channel, self._axis_windows[channel].start, self._axis_windows[channel].stop)
-                for channel in navigation.selected_channels
-            ),
-            plot_width,
+                self._render_windows[channel_index] = render_key
+
+        visible_subplots: list[tuple[SignalSubplot, SignalSource]] = []
+        for subplot in self.signal_subplots:
+            if not subplot.visible:
+                continue
+            try:
+                visible_subplots.append((subplot, self.signal_sources.get(subplot.source_id)))
+            except SignalSourceError:
+                continue
+        top_subplots = [(item, source) for item, source in visible_subplots if item.position == "top"]
+        bottom_subplots = [(item, source) for item, source in visible_subplots if item.position != "top"]
+        selected_channels = navigation.selected_channels
+        ordered_specs = (
+            [("subplot", item, source) for item, source in top_subplots]
+            + [("active", channel, None) for channel in selected_channels]
+            + [("subplot", item, source) for item, source in bottom_subplots]
         )
 
         self._updating_plot = True
@@ -4160,139 +4702,245 @@ class MainWindow(QMainWindow):
         self._scatter_events = {}
         self._selected_event_artists = {}
         self._interval_patches = {}
-        selected_channels = navigation.selected_channels
-        visible_subplots: list[tuple[SignalSubplot, SignalSource]] = []
-        for subplot in self.signal_subplots:
-            if not subplot.visible:
-                continue
-            try:
-                visible_subplots.append(
-                    (subplot, self.signal_sources.get(subplot.source_id))
-                )
-            except SignalSourceError:
-                continue
-        active_count = len(selected_channels)
-        total_axes = active_count + len(visible_subplots)
-        axes = []
-        if total_axes == 0:
+        axes: list[object] = []
+        active_share_axis = None
+        if not ordered_specs:
             axis = self.figure.add_subplot(111)
             axis.text(
-                0.5,
-                0.5,
-                "No channels selected. Select one or more channels to display.",
-                ha="center",
-                va="center",
-                transform=axis.transAxes,
+                0.5, 0.5, "No channels or independent plots selected.",
+                ha="center", va="center", transform=axis.transAxes,
             )
-            left = window.start / confirmed_rate if confirmed_rate else window.start
-            right = window.stop / confirmed_rate if confirmed_rate else window.stop
-            axis.set_xlim(left, right)
-            axis.set_xlabel(x_label)
-            axis.set_ylabel(y_label)
+            axis.set_xlabel(active_x_label)
+            axis.set_ylabel(active_y_label)
             axes.append(axis)
         else:
-            for row, channel_index in enumerate(selected_channels):
-                axis = self.figure.add_subplot(
-                    total_axes,
-                    1,
-                    row + 1,
-                    sharex=axes[0] if axes and self.sync_x_axes_check.isChecked() else None,
-                )
-                rendered = self._render_cache[channel_index]
-                channel_window = self._axis_windows[channel_index]
-                x_values = (
-                    rendered.sample_indices / confirmed_rate
-                    if confirmed_rate is not None
-                    else rendered.sample_indices
-                )
-                axis.plot(x_values, rendered.values, linewidth=0.65)
-                self._set_channel_axis_title(axis, channel_index, rendered)
-                axis.set_ylabel(
-                    y_label if len(selected_channels) == 1 or visible_subplots
-                    else ""
-                )
-                left = channel_window.start / confirmed_rate if confirmed_rate else channel_window.start
-                right = channel_window.stop / confirmed_rate if confirmed_rate else channel_window.stop
-                axis.set_xlim(left, right)
-                axis.tick_params(axis="x", labelbottom=(row == active_count - 1), labelsize=8)
-                axis.tick_params(axis="y", labelsize=8)
-                self._plot_channel_by_axis[axis] = channel_index
-                self._plot_source_by_axis[axis] = (
-                    registration.dataset.dataset_id, channel_index, None
-                )
-                self._cursor_lines[axis] = axis.axvline(
-                    0,
-                    color="tab:orange",
-                    linewidth=0.8,
-                    linestyle="--",
-                    alpha=0.8,
-                    visible=False,
-                )
-                if row == active_count - 1:
-                    axis.set_xlabel(x_label)
-                axes.append(axis)
-
-            for row, (subplot, source) in enumerate(visible_subplots, start=active_count):
-                axis = self.figure.add_subplot(total_axes, 1, row + 1)
-                source_summary = source.prepared.exploration.summary
-                source_x_label, source_y_label = plot_axis_labels(source_summary)
-                source_rate_entry = source_summary.metadata["sampling_rate_hz"]
-                source_rate = (
-                    float(source_rate_entry.value)
-                    if source_rate_entry.status is MetadataStatus.CONFIRMED
-                    and source_rate_entry.value is not None
-                    else None
-                )
-                rendered = self._render_subplot_axis(subplot, source, plot_width)
-                x_values = (
-                    rendered.sample_indices / source_rate
-                    if source_rate is not None
-                    else rendered.sample_indices
-                )
-                axis.plot(x_values, rendered.values, linewidth=0.65)
-                axis.set_title(
-                    f"{source.label} · Channel {subplot.channel_index}",
-                    loc="left",
-                    fontsize=8,
-                    pad=1,
-                )
-                axis.set_ylabel(source_y_label)
-                left = subplot.window.start / source_rate if source_rate else subplot.window.start
-                right = subplot.window.stop / source_rate if source_rate else subplot.window.stop
-                axis.set_xlim(left, right)
-                axis.set_xlabel(source_x_label)
+            total_axes = len(ordered_specs)
+            for row, (kind, item, source) in enumerate(ordered_specs, start=1):
+                if kind == "active":
+                    sharex = (
+                        active_share_axis
+                        if active_share_axis is not None and self.sync_x_axes_check.isChecked()
+                        else None
+                    )
+                    axis = self.figure.add_subplot(total_axes, 1, row, sharex=sharex)
+                    channel_index = int(item)
+                    rendered = self._render_cache[channel_index]
+                    channel_window = self._axis_windows[channel_index]
+                    x_values = (
+                        rendered.sample_indices / active_rate
+                        if active_rate is not None else rendered.sample_indices
+                    )
+                    axis.plot(x_values, rendered.values, linewidth=0.65)
+                    self._set_channel_axis_title(axis, channel_index, rendered)
+                    axis.set_ylabel(active_y_label if len(selected_channels) == 1 or visible_subplots else "")
+                    left = channel_window.start / active_rate if active_rate else channel_window.start
+                    right = channel_window.stop / active_rate if active_rate else channel_window.stop
+                    axis.set_xlim(left, right)
+                    self._plot_channel_by_axis[axis] = channel_index
+                    self._plot_source_by_axis[axis] = (registration.dataset.dataset_id, channel_index, None)
+                    if active_share_axis is None:
+                        active_share_axis = axis
+                    if row == total_axes or not any(spec[0] == "active" for spec in ordered_specs[row:]):
+                        axis.set_xlabel(active_x_label)
+                else:
+                    subplot = item
+                    axis = self.figure.add_subplot(total_axes, 1, row)
+                    self._draw_signal_subplot(axis, subplot, source, plot_width)
+                    self._plot_source_by_axis[axis] = (
+                        source.source_id, subplot.channel_index, subplot.plot_id
+                    )
                 axis.tick_params(axis="x", labelsize=8)
                 axis.tick_params(axis="y", labelsize=8)
-                self._plot_source_by_axis[axis] = (
-                    source.source_id, subplot.channel_index, subplot.plot_id
+                cursor = axis.axvline(
+                    0, color="tab:orange", linewidth=0.8,
+                    linestyle="--", alpha=0.8, visible=False,
                 )
-                self._cursor_lines[axis] = axis.axvline(
-                    0,
-                    color="tab:orange",
-                    linewidth=0.8,
-                    linestyle="--",
-                    alpha=0.8,
-                    visible=False,
-                )
+                self._cursor_lines[axis] = cursor
                 axes.append(axis)
 
-        if axes:
-            for axis in axes:
-                axis.callbacks.connect("xlim_changed", self._on_plot_limits_changed)
+        for axis in axes:
+            axis.callbacks.connect("xlim_changed", self._on_plot_limits_changed)
         self._updating_plot = False
         if len(selected_channels) > 1 and not visible_subplots:
-            self.figure.supylabel(y_label)
+            self.figure.supylabel(active_y_label)
         figure_width = max(4.0, self.canvas.width() / self.figure.dpi)
-        self.figure.set_size_inches(
-            figure_width, max(3.2, len(axes) * 1.15), forward=True
-        )
+        self.figure.set_size_inches(figure_width, max(3.2, len(axes) * 1.15), forward=True)
         self.canvas.setMinimumHeight(max(280, len(axes) * 135))
-        self.figure.subplots_adjust(left=0.085, right=0.995, top=0.985, bottom=0.075, hspace=0.18)
+        self.figure.subplots_adjust(left=0.085, right=0.995, top=0.985, bottom=0.075, hspace=0.27)
         self.navigation_toolbar.update()
         self._refresh_detection_artists()
         self._refresh_selection_artists()
+        self._render_cache_key = (
+            id(dataset),
+            tuple(
+                (
+                    channel,
+                    self._axis_windows.get(channel, window).start,
+                    self._axis_windows.get(channel, window).stop,
+                )
+                for channel in selected_channels
+            ),
+            plot_width,
+        )
         self.canvas.draw_idle()
         self._sync_mua_from_navigation()
+
+    def _draw_signal_subplot(
+        self, axis, subplot: SignalSubplot, source: SignalSource, pixel_width: int
+    ) -> None:
+        summary = source.prepared.exploration.summary
+        rate_entry = summary.metadata["sampling_rate_hz"]
+        rate = (
+            float(rate_entry.value)
+            if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
+            else None
+        )
+        units = summary.metadata["units"]
+        unit_text = (
+            str(units.value)
+            if units.value is not None and units.status is not MetadataStatus.UNKNOWN
+            else "unknown units"
+        )
+        title = f"{source.label} · Ch {subplot.channel_index} · {subplot.representation}"
+        start, stop = subplot.window.start, subplot.window.stop
+        if subplot.representation in {"trace", "oscillogram", "imported_envelope"}:
+            rendered = self._render_subplot_axis(subplot, source, pixel_width)
+            x_values = rendered.sample_indices / rate if rate else rendered.sample_indices
+            axis.plot(x_values, rendered.values, linewidth=0.65)
+            _source_time, y_label = plot_axis_labels(summary)
+            if subplot.representation == "imported_envelope":
+                title += " · imported envelope"
+            axis.set_ylabel(y_label)
+            x_label = "Time from this source's sample 0 (s)" if rate else "Source sample index"
+            left = start / rate if rate else start
+            right = stop / rate if rate else stop
+            axis.set_xlim(left, right)
+            axis.set_title(title, loc="left", fontsize=8, pad=1)
+            axis.set_xlabel(x_label)
+            return
+
+        transformed, error = self._subplot_transform(subplot, source)
+        if error:
+            axis.text(0.5, 0.5, error, ha="center", va="center", wrap=True, transform=axis.transAxes)
+            axis.set_axis_off()
+            return
+        if transformed is None:
+            axis.text(
+                0.5, 0.5, "Calculating display representation…",
+                ha="center", va="center", transform=axis.transAxes,
+            )
+            axis.set_xlim(start / rate if rate else start, stop / rate if rate else stop)
+            axis.set_title(title, loc="left", fontsize=8, pad=1)
+            return
+        if isinstance(transformed, SpectrogramResult):
+            axis.pcolormesh(
+                transformed.times_s,
+                transformed.frequencies_hz,
+                transformed.values,
+                shading="auto",
+                cmap="magma",
+            )
+            quantity = "magnitude" if transformed.quantity == "magnitude" else "power"
+            physical_unit = (
+                str(units.value)
+                if units.value is not None and units.status is MetadataStatus.CONFIRMED
+                else "source unit"
+            )
+            quantity_unit = physical_unit if transformed.quantity == "magnitude" else f"{physical_unit}²"
+            scale = (
+                f"relative dB re 1 {quantity_unit}"
+                if transformed.scale == "logarithmic"
+                else quantity_unit
+            )
+            axis.set_ylabel("Frequency (Hz)")
+            axis.set_xlabel("Time from source sample 0 (s)")
+            axis.set_title(f"{title} · {quantity} ({scale})", loc="left", fontsize=8, pad=1)
+            axis.text(
+                0.995, 0.98,
+                "Color: 20 log10 magnitude" if transformed.scale == "logarithmic" and transformed.quantity == "magnitude"
+                else "Color: 10 log10 power" if transformed.scale == "logarithmic"
+                else "Color: linear",
+                ha="right", va="top", fontsize=7, transform=axis.transAxes,
+            )
+            axis.set_ylim(
+                transformed.frequencies_hz[0], transformed.frequencies_hz[-1]
+            )
+            axis.set_xlim(start / rate, stop / rate)
+            return
+        x_values = (
+            transformed.sample_indices / rate
+            if rate is not None else transformed.sample_indices
+        )
+        axis.plot(x_values, transformed.values, linewidth=0.8, color="tab:blue")
+        axis.set_ylabel(f"{transformed.method.title()} envelope ({unit_text})")
+        axis.set_xlabel("Time from source sample 0 (s)" if rate else "Source sample index")
+        axis.set_title(f"{title} · calculated {transformed.method} envelope", loc="left", fontsize=8, pad=1)
+        axis.set_xlim(start / rate if rate else start, stop / rate if rate else stop)
+
+    def _subplot_transform(
+        self, subplot: SignalSubplot, source: SignalSource
+    ) -> tuple[SpectrogramResult | EnvelopeResult | None, str | None]:
+        rate_entry = source.prepared.exploration.summary.metadata["sampling_rate_hz"]
+        rate = (
+            float(rate_entry.value)
+            if rate_entry.status is MetadataStatus.CONFIRMED and rate_entry.value is not None
+            else None
+        )
+        if subplot.representation == "spectrogram" and rate is None:
+            return None, "Spectrogram requires a confirmed sampling rate. Confirm the source rate in Metadata."
+        if (
+            subplot.representation == "envelope"
+            and isinstance(subplot.config, EnvelopeConfig)
+            and subplot.config.method == "rms"
+            and subplot.config.window_unit == "milliseconds"
+            and rate is None
+        ):
+            return None, "Millisecond envelope windows require a confirmed sampling rate. Choose samples or confirm the rate."
+        if subplot.config is None:
+            return None, "This transformed plot has no configuration."
+        key = (
+            source.source_id,
+            str(source.registration.session_handle),
+            subplot.channel_index,
+            subplot.window.start,
+            subplot.window.stop,
+            subplot.representation,
+            subplot.config.model_dump_json(),
+        )
+        cached = self._subplot_transform_cache.get(subplot.plot_id)
+        if cached is not None and cached[0] == key:
+            return cached[1], None
+        previous_error = self._subplot_transform_errors.get(subplot.plot_id)
+        if previous_error is not None and previous_error[0] == key:
+            return None, previous_error[1]
+        if self._subplot_transform_pending.get(subplot.plot_id) != key:
+            self._subplot_transform_pending[subplot.plot_id] = key
+            reference = source.registration.reference(
+                (subplot.channel_index,),
+                SampleInterval(start=subplot.window.start, stop=subplot.window.stop),
+            )
+            representation = subplot.representation
+            config = subplot.config
+            transform_sample_start = subplot.window.start
+
+            def task():
+                try:
+                    data = self.dataset_store.resolve(reference)
+                    samples = data.channels[0].samples
+                    if representation == "spectrogram":
+                        result = compute_spectrogram(
+                            samples, rate, config, sample_start=transform_sample_start
+                        )
+                    else:
+                        result = compute_envelope(
+                            samples, rate, config, sample_start=transform_sample_start
+                        )
+                    return subplot.plot_id, key, result, None
+                except (DatasetAccessError, OSError, TypeError, ValueError, IndexError) as exc:
+                    return subplot.plot_id, key, None, str(exc)
+
+            self._start_view_worker(f"subplot-transform:{subplot.plot_id}", task)
+        return None, None
 
     def _render_subplot_axis(
         self,
@@ -4495,8 +5143,28 @@ class MainWindow(QMainWindow):
             except (SignalSourceError, StopIteration, ValueError):
                 return
             if new_window != subplot.window:
+                if subplot.representation in {"spectrogram", "envelope"}:
+                    rate_entry = source.prepared.exploration.summary.metadata[
+                        "sampling_rate_hz"
+                    ]
+                    confirmed_rate = (
+                        float(rate_entry.value)
+                        if rate_entry.status is MetadataStatus.CONFIRMED
+                        and rate_entry.value is not None else None
+                    )
+                    max_samples = int(confirmed_rate * 10) if confirmed_rate else 300_000
+                    if new_window.stop - new_window.start > max_samples:
+                        new_window = SampleWindow(new_window.start, min(
+                            source.sample_count, new_window.start + max_samples
+                        ))
                 subplot.window = new_window
-                self._subplot_render_cache.pop(subplot.plot_id, None)
+                if subplot.representation in {"trace", "oscillogram", "imported_envelope"}:
+                    self._subplot_render_cache.pop(subplot.plot_id, None)
+                else:
+                    self._subplot_transform_cache.pop(subplot.plot_id, None)
+                    self._subplot_transform_errors.pop(subplot.plot_id, None)
+                    QTimer.singleShot(0, self._redraw_navigation_view)
+                    return
                 rendered = self._render_subplot_axis(
                     subplot, source, self._available_plot_width()
                 )
@@ -6969,6 +7637,7 @@ class MainWindow(QMainWindow):
         )
 
     def _start_view_worker(self, view_name: str, task) -> None:
+        self._view_generations.setdefault(view_name, 0)
         self._view_generations[view_name] += 1
         generation = self._view_generations[view_name]
         thread = QThread(self)
@@ -7006,6 +7675,34 @@ class MainWindow(QMainWindow):
     def _on_view_finished(self, name: str, generation: int, result, error) -> None:
         if generation != self._view_generations.get(name):
             return
+        if name == "waveform_inspector":
+            if error is not None:
+                self._render_cursor_inspector_message(f"Waveform inspector failed: {error}")
+            else:
+                self._render_cursor_inspector(result)
+            return
+        if name.startswith("subplot-transform:"):
+            plot_id = name.partition(":")[2]
+            pending_key = self._subplot_transform_pending.get(plot_id)
+            completed_key = result[1] if isinstance(result, tuple) and len(result) >= 2 else pending_key
+            if pending_key == completed_key:
+                self._subplot_transform_pending.pop(plot_id, None)
+            if not any(item.plot_id == plot_id for item in self.signal_subplots):
+                self._subplot_transform_cache.pop(plot_id, None)
+                self._subplot_transform_errors.pop(plot_id, None)
+                return
+            if error is not None:
+                self._subplot_transform_errors[plot_id] = (completed_key or (), str(error))
+            elif isinstance(result, tuple) and len(result) == 4:
+                completed_plot_id, key, transformed, transform_error = result
+                if completed_plot_id == plot_id:
+                    if transform_error is None:
+                        self._subplot_transform_cache[plot_id] = (key, transformed)
+                        self._subplot_transform_errors.pop(plot_id, None)
+                    else:
+                        self._subplot_transform_errors[plot_id] = (key, transform_error)
+            self._redraw_navigation_view()
+            return
         if error is not None:
             if name == "detector_preview":
                 self._detector_preview_data = None
@@ -7015,7 +7712,6 @@ class MainWindow(QMainWindow):
                 return
             if name == "waveform_preview":
                 self.waveform_preview_status.setText(f"Preview failed: {error}")
-                self.waveform_inspector_status.setText(f"Preview failed: {error}")
                 return
             if name == "mua_preview":
                 self.mua_preview_status.setText(f"Preview failed: {error}")

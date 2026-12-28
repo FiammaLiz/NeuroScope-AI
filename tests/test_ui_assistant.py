@@ -95,16 +95,30 @@ def _consent(monkeypatch):
         "question",
         lambda *args, **kwargs: QMessageBox.Yes,
     )
-    monkeypatch.setattr(
-        main_window_module.QInputDialog,
-        "getText",
-        lambda *args, **kwargs: ("Researcher A", True),
-    )
+
+
+def test_robot_assistant_launcher_is_accessible_and_opens_existing_chat(app):
+    window = MainWindow()
+    button = window.assistant_floating_button
+    assert button.accessibleName() == "Open Research Assistant"
+    assert button.accessibleDescription()
+    assert button.toolTip()
+    assert button.width() >= 70 and button.height() >= 70
+    button.click()
+    app.processEvents()
+    assert window.assistant_dialog.isVisible()
+    window.assistant_dialog.close()
+    window.close()
 
 
 def test_chat_runs_off_gui_thread_and_proposal_requires_trusted_researcher_approval(
     app, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(
+        main_window_module.QInputDialog,
+        "getText",
+        lambda *args, **kwargs: ("Researcher A", True),
+    )
     calls = []
 
     def execute(input_data, parameters, _context):
