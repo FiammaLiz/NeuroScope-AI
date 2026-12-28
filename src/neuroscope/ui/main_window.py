@@ -171,6 +171,12 @@ from ..rendering import (
     render_exploration_signal,
     sample_index_from_coordinate,
 )
+from ..signal_sources import (
+    SignalSource,
+    SignalSourceError,
+    SignalSourceRegistry,
+    SignalSubplot,
+)
 from .dataset_setup import DatasetSetupWizard
 from .interactive_preview import isi_preview, mua_preview, waveform_preview
 from .mua_export import export_mua_csv
@@ -632,6 +638,8 @@ class MainWindow(QMainWindow):
         self.active_registration: DatasetRegistration | None = None
         self.navigation_state: NavigationState | None = None
         self.dataset_store = DatasetStore()
+        self.signal_sources = SignalSourceRegistry(self.dataset_store)
+        self.signal_subplots: list[SignalSubplot] = []
         self.operation_registry = OperationRegistry()
         register_negative_spike_detector(self.operation_registry)
         register_signed_peak_detector(self.operation_registry)
@@ -746,6 +754,8 @@ class MainWindow(QMainWindow):
         self._independent_axis_mode = False
         self._render_windows: dict[int, tuple[int, int, int]] = {}
         self._plot_channel_by_axis = {}
+        self._plot_source_by_axis: dict[object, tuple[str, int, str | None]] = {}
+        self._subplot_render_cache: dict[str, tuple[tuple[object, ...], RenderedSignal]] = {}
         self._cursor_lines = {}
         self._event_scatters = {}
         self._scatter_events = {}
@@ -862,10 +872,42 @@ class MainWindow(QMainWindow):
         self.dataset_explorer.setMaximumHeight(165)
         self.dataset_explorer.setMinimumHeight(78)
         self.dataset_explorer.setToolTip(
-            "Configured variables are grouped by signal type. Double-click a variable to open it."
+            "Configured variables are grouped by signal type. Double-click to set the analysis source; use Add to plots to keep existing views."
         )
         self.dataset_explorer.itemDoubleClicked.connect(self._open_explorer_variable)
+        self.dataset_explorer.itemChanged.connect(self._on_explorer_item_changed)
+        self.dataset_explorer.currentItemChanged.connect(
+            self._on_explorer_item_selected
+        )
         left_layout.addWidget(self.dataset_explorer)
+        signal_plot_actions = QHBoxLayout()
+        self.add_signal_plot_button = QPushButton("Add to plots")
+        self.add_signal_plot_button.setToolTip(
+            "Add the selected configured variable or channel as an independent subplot."
+        )
+        self.add_signal_plot_button.clicked.connect(
+            self._add_selected_to_signal_view
+        )
+        self.remove_signal_plot_button = QPushButton("Remove plot")
+        self.remove_signal_plot_button.setToolTip(
+            "Remove only the selected subplot; its registered data source remains available."
+        )
+        self.remove_signal_plot_button.setEnabled(False)
+        self.remove_signal_plot_button.clicked.connect(
+            self._remove_selected_signal_subplot
+        )
+        signal_plot_actions.addWidget(self.add_signal_plot_button)
+        signal_plot_actions.addWidget(self.remove_signal_plot_button)
+        left_layout.addLayout(signal_plot_actions)
+        subplot_channel_row = QHBoxLayout()
+        subplot_channel_row.addWidget(QLabel("Selected plot channel"))
+        self.subplot_channel_box = QComboBox()
+        self.subplot_channel_box.setEnabled(False)
+        self.subplot_channel_box.currentIndexChanged.connect(
+            self._on_subplot_channel_changed
+        )
+        subplot_channel_row.addWidget(self.subplot_channel_box, 1)
+        left_layout.addLayout(subplot_channel_row)
         sampling_row = QHBoxLayout()
         self.sampling_rate_status_label = QLabel("Sampling rate: unknown")
         self.confirm_sampling_rate_button = QPushButton("Confirm rate…")
@@ -1972,50 +2014,312 @@ class MainWindow(QMainWindow):
         """Show configured source variables by modality with compact metadata."""
         if not hasattr(self, "dataset_explorer"):
             return
-        active_name = (
-            self.active_dataset.profile.dataset_path
-            if self.active_dataset is not None else None
+        selected_item = self.dataset_explorer.currentItem()
+        selected_plot_id = (
+            selected_item.data(0, Qt.UserRole)
+            if selected_item is not None
+            and selected_item.data(0, Qt.UserRole + 1) == "subplot"
+            else None
         )
+        self.dataset_explorer.blockSignals(True)
         self.dataset_explorer.clear()
         grouped: dict[str, list[VariableSetup]] = {}
         for setup in self._mat_setups:
             grouped.setdefault(self._explorer_group(setup.signal_kind), []).append(setup)
         if not grouped:
             self.dataset_explorer.addTopLevelItem(QTreeWidgetItem(["Load a dataset to explore configured variables"]))
-            return
-        order = (
-            "Raw neural voltage", "LFP", "Audio and behavioral signals",
-            "MUA and spike events", "Other configured signals",
-        )
-        for group_name in order:
-            setups = grouped.get(group_name, ())
-            if not setups:
-                continue
-            parent = QTreeWidgetItem([f"{group_name} ({len(setups)})"])
-            self.dataset_explorer.addTopLevelItem(parent)
-            for setup in setups:
-                name = setup.variable.name
-                active = name == active_name
-                child = QTreeWidgetItem([("● " if active else "") + name])
-                child.setData(0, Qt.UserRole, name)
-                details = [f"Shape: {setup.variable.shape}", f"Type: {setup.variable.dtype}"]
-                details.append(f"Signal type: {setup.signal_kind or 'unknown'} ({'confirmed' if setup.confirmed else 'inferred'})")
-                details.append(
-                    f"Sampling rate: {setup.sampling_rate_hz:g} Hz ({'confirmed' if setup.confirmed else 'inferred'})"
-                    if setup.sampling_rate_hz is not None else "Sampling rate: unknown"
+        else:
+            order = (
+                "Raw neural voltage", "LFP", "Audio and behavioral signals",
+                "MUA and spike events", "Other configured signals",
+            )
+            for group_name in order:
+                setups = grouped.get(group_name, ())
+                if not setups:
+                    continue
+                parent = QTreeWidgetItem([f"{group_name} ({len(setups)})"])
+                self.dataset_explorer.addTopLevelItem(parent)
+                for setup in setups:
+                    name = setup.variable.name
+                    active = (
+                        self.active_dataset is not None
+                        and self.active_dataset.profile.dataset_path == name
+                        and self._mat_setup_path is not None
+                        and self.active_dataset.path.resolve() == self._mat_setup_path.resolve()
+                    )
+                    child = QTreeWidgetItem([("● " if active else "") + name])
+                    child.setData(0, Qt.UserRole, name)
+                    child.setData(0, Qt.UserRole + 1, "variable")
+                    details = [f"Shape: {setup.variable.shape}", f"Type: {setup.variable.dtype}"]
+                    details.append(f"Signal type: {setup.signal_kind or 'unknown'} ({'confirmed' if setup.confirmed else 'inferred'})")
+                    details.append(
+                        f"Sampling rate: {setup.sampling_rate_hz:g} Hz ({'confirmed' if setup.confirmed else 'inferred'})"
+                        if setup.sampling_rate_hz is not None else "Sampling rate: unknown"
+                    )
+                    details.append(
+                        f"Channel axis: {setup.channel_axis}"
+                        if setup.channel_axis is not None else "Single channel"
+                    )
+                    details.append(f"Units: {setup.units or 'unknown'}")
+                    child.setToolTip(0, "\n".join(details))
+                    child.setTextAlignment(0, Qt.AlignLeft | Qt.AlignVCenter)
+                    parent.addChild(child)
+                parent.setExpanded(True)
+        if self.signal_subplots:
+            plot_group = QTreeWidgetItem(
+                [f"Displayed signal plots ({len(self.signal_subplots)})"]
+            )
+            self.dataset_explorer.addTopLevelItem(plot_group)
+            for subplot in self.signal_subplots:
+                try:
+                    source = self.signal_sources.get(subplot.source_id)
+                except SignalSourceError:
+                    continue
+                plot_item = QTreeWidgetItem(
+                    [f"{source.label} · Channel {subplot.channel_index}"]
                 )
-                details.append(
-                    f"Channel axis: {setup.channel_axis}"
-                    if setup.channel_axis is not None else "Single channel"
+                plot_item.setData(0, Qt.UserRole, subplot.plot_id)
+                plot_item.setData(0, Qt.UserRole + 1, "subplot")
+                plot_item.setData(0, Qt.UserRole + 2, subplot.source_id)
+                plot_item.setFlags(plot_item.flags() | Qt.ItemIsUserCheckable)
+                plot_item.setCheckState(
+                    0, Qt.Checked if subplot.visible else Qt.Unchecked
                 )
-                details.append(f"Units: {setup.units or 'unknown'}")
-                child.setToolTip(0, "\n".join(details))
-                child.setTextAlignment(0, Qt.AlignLeft | Qt.AlignVCenter)
-                parent.addChild(child)
-            parent.setExpanded(True)
+                summary = source.prepared.exploration.summary
+                x_label, y_label = plot_axis_labels(summary)
+                plot_item.setToolTip(
+                    0,
+                    f"Source: {source.label}\nChannel: {subplot.channel_index}\n"
+                    f"Representation: {subplot.representation}\n"
+                    f"X axis: {x_label}\nY axis: {y_label}\n"
+                    f"Independent viewport: [{subplot.window.start}, {subplot.window.stop}) samples",
+                )
+                plot_group.addChild(plot_item)
+            plot_group.setExpanded(True)
         self.dataset_explorer.expandAll()
+        self.dataset_explorer.blockSignals(False)
+        if selected_plot_id:
+            for index in range(self.dataset_explorer.topLevelItemCount()):
+                item = self.dataset_explorer.topLevelItem(index)
+                for child_index in range(item.childCount()):
+                    child = item.child(child_index)
+                    if child.data(0, Qt.UserRole) == selected_plot_id:
+                        self.dataset_explorer.setCurrentItem(child)
+                        break
+        self._on_explorer_item_selected(self.dataset_explorer.currentItem(), None)
+
+    def _on_explorer_item_selected(self, current, _previous=None) -> None:
+        kind = current.data(0, Qt.UserRole + 1) if current is not None else None
+        is_subplot = kind == "subplot"
+        self.remove_signal_plot_button.setEnabled(is_subplot)
+        self.add_signal_plot_button.setEnabled(
+            self.active_dataset is not None
+            and (kind in {"variable", "subplot"} or not self._mat_setups)
+        )
+        self.add_signal_plot_button.setText(
+            "Add channel plot" if is_subplot else "Add to plots"
+        )
+        self.subplot_channel_box.blockSignals(True)
+        self.subplot_channel_box.clear()
+        if is_subplot:
+            plot_id = current.data(0, Qt.UserRole)
+            subplot = next(
+                (item for item in self.signal_subplots if item.plot_id == plot_id),
+                None,
+            )
+            source = (
+                self.signal_sources.get(subplot.source_id)
+                if subplot is not None else None
+            )
+            if subplot is not None and source is not None:
+                for channel in range(source.channel_count):
+                    self.subplot_channel_box.addItem(
+                        f"Channel {channel}", channel
+                    )
+                self.subplot_channel_box.setCurrentIndex(
+                    self.subplot_channel_box.findData(subplot.channel_index)
+                )
+        self.subplot_channel_box.setEnabled(is_subplot)
+        self.subplot_channel_box.blockSignals(False)
+
+    def _on_explorer_item_changed(self, item, _column: int) -> None:
+        if item.data(0, Qt.UserRole + 1) != "subplot":
+            return
+        plot_id = item.data(0, Qt.UserRole)
+        subplot = next(
+            (entry for entry in self.signal_subplots if entry.plot_id == plot_id),
+            None,
+        )
+        if subplot is None:
+            return
+        subplot.visible = item.checkState(0) == Qt.Checked
+        self._redraw_navigation_view()
+
+    def _on_subplot_channel_changed(self, _index: int) -> None:
+        current = self.dataset_explorer.currentItem()
+        if current is None or current.data(0, Qt.UserRole + 1) != "subplot":
+            return
+        plot_id = current.data(0, Qt.UserRole)
+        subplot = next(
+            (entry for entry in self.signal_subplots if entry.plot_id == plot_id),
+            None,
+        )
+        if subplot is None:
+            return
+        source = self.signal_sources.get(subplot.source_id)
+        channel = self.subplot_channel_box.currentData()
+        if channel is None:
+            return
+        subplot.select_channel(int(channel), source)
+        self._subplot_render_cache.pop(subplot.plot_id, None)
+        current.setText(0, f"{source.label} · Channel {subplot.channel_index}")
+        self._redraw_navigation_view()
+
+    def _add_selected_to_signal_view(self) -> None:
+        current = self.dataset_explorer.currentItem()
+        kind = current.data(0, Qt.UserRole + 1) if current is not None else None
+        try:
+            if kind == "subplot":
+                source_id = current.data(0, Qt.UserRole + 2)
+                source = self.signal_sources.get(source_id)
+            elif kind == "variable":
+                if self._mat_setup_path is None:
+                    raise ValueError("The configured MATLAB source is no longer available.")
+                name = current.data(0, Qt.UserRole)
+                setup = next(
+                    item for item in self._mat_setups if item.variable.name == name
+                )
+                source = self._load_configured_signal_source(
+                    self._mat_setup_path, setup
+                )
+            elif self.active_registration is not None:
+                source = self.signal_sources.get(
+                    self.active_registration.dataset.dataset_id
+                )
+            else:
+                raise ValueError("Load a dataset before adding a signal plot.")
+            used_channels = {
+                plot.channel_index
+                for plot in self.signal_subplots
+                if plot.source_id == source.source_id
+            }
+            channel = next(
+                (index for index in range(source.channel_count) if index not in used_channels),
+                0,
+            )
+            subplot = SignalSubplot.for_source(source, channel)
+            self.signal_subplots.append(subplot)
+            self._refresh_dataset_explorer()
+            for index in range(self.dataset_explorer.topLevelItemCount()):
+                parent = self.dataset_explorer.topLevelItem(index)
+                for child_index in range(parent.childCount()):
+                    child = parent.child(child_index)
+                    if child.data(0, Qt.UserRole) == subplot.plot_id:
+                        self.dataset_explorer.setCurrentItem(child)
+                        break
+            self._redraw_navigation_view()
+        except (StopIteration, OSError, ValueError, SignalSourceError) as exc:
+            QMessageBox.warning(self, "Signal plot unavailable", str(exc))
+
+    def _remove_selected_signal_subplot(self) -> None:
+        current = self.dataset_explorer.currentItem()
+        if current is None or current.data(0, Qt.UserRole + 1) != "subplot":
+            return
+        plot_id = current.data(0, Qt.UserRole)
+        removed = next(
+            (entry for entry in self.signal_subplots if entry.plot_id == plot_id),
+            None,
+        )
+        if removed is None:
+            return
+        self.signal_subplots.remove(removed)
+        self._subplot_render_cache.pop(removed.plot_id, None)
+        self._refresh_dataset_explorer()
+        self._redraw_navigation_view()
+
+    def _load_configured_signal_source(
+        self, path: Path, setup: VariableSetup
+    ) -> SignalSource:
+        """Reuse or register one configured MATLAB variable without activation."""
+        existing = self.signal_sources.find_mat_variable(path, setup.variable.name)
+        if existing is not None:
+            profile = existing.profile
+            configured_values = {
+                "signal_kind": setup.signal_kind,
+                "sampling_rate_hz": setup.sampling_rate_hz,
+                "units": setup.units,
+                "filtering_description": setup.filtering_description,
+            }
+            fields_match = all(
+                getattr(profile.metadata, field) == value
+                for field, value in configured_values.items()
+            ) and profile.metadata.channel_axis == setup.channel_axis
+            populated = [field for field, value in configured_values.items() if value is not None]
+            confirmation_matches = all(
+                (field in profile.confirmed_fields) == bool(setup.confirmed)
+                for field in populated
+            )
+            if fields_match and confirmation_matches:
+                return existing
+        if self._mat_setup_signature is not None:
+            stat = path.stat()
+            if self._mat_setup_signature != (stat.st_size, stat.st_mtime_ns):
+                raise ValueError("The MAT file changed. Run Dataset Setup Wizard again.")
+        current = next(
+            (
+                item for item in discover_mat_variables(path)
+                if item.name == setup.variable.name
+            ),
+            None,
+        )
+        if (
+            current is None
+            or current.shape != setup.variable.shape
+            or current.dtype != setup.variable.dtype
+        ):
+            raise ValueError("The MAT variable changed. Run Dataset Setup Wizard again.")
+        prepared = prepare_dataset(
+            path,
+            variable_name=setup.variable.name,
+            confirm_channel_axis=lambda _shape: setup.channel_axis,
+        )
+        if prepared is None:
+            raise ValueError("The MATLAB variable was not loaded.")
+        try:
+            saved = self._saved_mat_profiles(path).get(setup.variable.name)
+            prepared = apply_variable_setup(prepared, setup, existing_profile=saved)
+            if existing is not None and existing.source_id == prepared.profile.dataset_id:
+                source = self.signal_sources.replace(existing.source_id, prepared)
+            else:
+                source = self.signal_sources.register(prepared)
+        except Exception:
+            prepared.close()
+            raise
+        self._subplot_render_cache.clear()
+        if self.store is not None:
+            try:
+                self.store.save_profile(prepared.profile)
+                self._mark_quick_session_dirty()
+            except (OSError, TypeError, ValueError) as exc:
+                self.operation_review.append(
+                    f"\nSignal source profile could not be saved: {exc}"
+                )
+        return source
 
     def _open_explorer_variable(self, item: QTreeWidgetItem, _column: int) -> None:
+        kind = item.data(0, Qt.UserRole + 1)
+        if kind == "subplot":
+            source_id = item.data(0, Qt.UserRole + 2)
+            try:
+                source = self.signal_sources.get(source_id)
+                self._commit_dataset(
+                    source.prepared,
+                    preserve_sources=True,
+                    registered_source=source,
+                )
+            except SignalSourceError as exc:
+                QMessageBox.warning(self, "Signal source unavailable", str(exc))
+            return
         name = item.data(0, Qt.UserRole)
         if not name or self._mat_setup_path is None:
             return
@@ -2273,7 +2577,7 @@ class MainWindow(QMainWindow):
 
     def _on_plot_button_press(self, event) -> None:
         channel_index = self._plot_channel_by_axis.get(event.inaxes)
-        if channel_index is None or event.xdata is None or self.active_dataset is None:
+        if event.inaxes not in self._plot_source_by_axis:
             return
         if getattr(self.navigation_toolbar, "mode", ""):
             return
@@ -2283,6 +2587,8 @@ class MainWindow(QMainWindow):
                 float(event.x),
                 *map(float, event.inaxes.get_xlim()),
             )
+            return
+        if channel_index is None or event.xdata is None or self.active_dataset is None:
             return
         if event.button not in (1, 1.0):
             return
@@ -2370,9 +2676,8 @@ class MainWindow(QMainWindow):
         """Zoom or horizontally scroll the hovered signal axis predictably."""
         axis = getattr(event, "inaxes", None)
         if (
-            axis not in self._plot_channel_by_axis
-            or self.active_dataset is None
-            or self.navigation_state is None
+            axis not in self._plot_source_by_axis
+            or (axis in self._plot_channel_by_axis and self.navigation_state is None)
         ):
             return
         steps = self._normalized_plot_wheel_steps(event)
@@ -3376,7 +3681,13 @@ class MainWindow(QMainWindow):
             return None
         return 0 if choice.startswith("Axis 0") else 1
 
-    def _commit_dataset(self, prepared: PreparedDataset) -> None:
+    def _commit_dataset(
+        self,
+        prepared: PreparedDataset,
+        *,
+        preserve_sources: bool | None = None,
+        registered_source: SignalSource | None = None,
+    ) -> None:
         """Apply a completely prepared dataset to the active view state."""
         active_view = any(thread.isRunning() for thread, _worker in self._view_workers)
         if self._execution_in_flight or (
@@ -3404,11 +3715,36 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Quick session unavailable", str(exc))
             return
         previous = self.active_dataset
-        previous_registration = self.active_registration
+        same_mat_source = (
+            previous is not None
+            and previous.profile.dataset_path is not None
+            and previous.path.resolve() == prepared.path.resolve()
+        )
+        if preserve_sources is None:
+            preserve_sources = same_mat_source
+        if not preserve_sources:
+            self.signal_sources.clear()
+            self.signal_subplots.clear()
+            self._subplot_render_cache.clear()
+        elif registered_source is None:
+            try:
+                current_source = self.signal_sources.get(prepared.profile.dataset_id)
+            except SignalSourceError:
+                current_source = None
+            if current_source is None:
+                registered_source = self.signal_sources.register(prepared)
+            elif current_source.prepared is prepared:
+                registered_source = current_source
+            else:
+                registered_source = self.signal_sources.replace(
+                    current_source.source_id, prepared
+                )
+        if registered_source is None:
+            registered_source = self.signal_sources.register(prepared)
         summary = prepared.exploration.summary
         metadata_text = metadata_panel_text(prepared)
         navigation_state = NavigationState.from_exploration(prepared.exploration)
-        registration = self.dataset_store.register(prepared.exploration)
+        registration = registered_source.registration
         self._dataset_generation += 1
         self._assistant_generation += 1
         self._invalidate_prepared("dataset changed")
@@ -3449,11 +3785,8 @@ class MainWindow(QMainWindow):
                 self.store.save_profile(prepared.profile)
             except (OSError, TypeError, ValueError) as exc:
                 self.operation_review.append(f"\nDataset profile could not be saved: {exc}")
-        if previous is not None and previous is not prepared:
-            if previous_registration is not None:
-                self.dataset_store.unregister(previous_registration.session_handle)
-            else:
-                previous.close()
+        # SignalSourceRegistry owns registrations across active-source switches.
+        # An inactive configured source remains available to existing subplots.
         self.navigation_state = navigation_state
         self.scientific_selection = ScientificSelectionState(
             dataset_id=registration.dataset.dataset_id,
@@ -3763,7 +4096,8 @@ class MainWindow(QMainWindow):
     def _redraw_navigation_view(self) -> None:
         dataset = self.active_dataset
         navigation = self.navigation_state
-        if dataset is None or navigation is None:
+        registration = self.active_registration
+        if dataset is None or navigation is None or registration is None:
             return
         self.statusBar().clearMessage()
 
@@ -3820,33 +4154,46 @@ class MainWindow(QMainWindow):
         self._updating_plot = True
         self.figure.clear()
         self._plot_channel_by_axis = {}
+        self._plot_source_by_axis = {}
         self._cursor_lines = {}
         self._event_scatters = {}
         self._scatter_events = {}
         self._selected_event_artists = {}
         self._interval_patches = {}
         selected_channels = navigation.selected_channels
-        if not selected_channels:
-            axes = [self.figure.add_subplot(111)]
-            axes[0].text(
+        visible_subplots: list[tuple[SignalSubplot, SignalSource]] = []
+        for subplot in self.signal_subplots:
+            if not subplot.visible:
+                continue
+            try:
+                visible_subplots.append(
+                    (subplot, self.signal_sources.get(subplot.source_id))
+                )
+            except SignalSourceError:
+                continue
+        active_count = len(selected_channels)
+        total_axes = active_count + len(visible_subplots)
+        axes = []
+        if total_axes == 0:
+            axis = self.figure.add_subplot(111)
+            axis.text(
                 0.5,
                 0.5,
                 "No channels selected. Select one or more channels to display.",
                 ha="center",
                 va="center",
-                transform=axes[0].transAxes,
+                transform=axis.transAxes,
             )
             left = window.start / confirmed_rate if confirmed_rate else window.start
             right = window.stop / confirmed_rate if confirmed_rate else window.stop
-            axes[0].set_xlim(left, right)
-            axes[0].set_xlabel(x_label)
-            axes[0].set_ylabel(y_label)
+            axis.set_xlim(left, right)
+            axis.set_xlabel(x_label)
+            axis.set_ylabel(y_label)
+            axes.append(axis)
         else:
-            axes = []
-            count = len(selected_channels)
             for row, channel_index in enumerate(selected_channels):
                 axis = self.figure.add_subplot(
-                    count,
+                    total_axes,
                     1,
                     row + 1,
                     sharex=axes[0] if axes and self.sync_x_axes_check.isChecked() else None,
@@ -3860,13 +4207,19 @@ class MainWindow(QMainWindow):
                 )
                 axis.plot(x_values, rendered.values, linewidth=0.65)
                 self._set_channel_axis_title(axis, channel_index, rendered)
-                axis.set_ylabel(y_label if count == 1 else "")
+                axis.set_ylabel(
+                    y_label if len(selected_channels) == 1 or visible_subplots
+                    else ""
+                )
                 left = channel_window.start / confirmed_rate if confirmed_rate else channel_window.start
                 right = channel_window.stop / confirmed_rate if confirmed_rate else channel_window.stop
                 axis.set_xlim(left, right)
-                axis.tick_params(axis="x", labelbottom=(row == count - 1), labelsize=8)
+                axis.tick_params(axis="x", labelbottom=(row == active_count - 1), labelsize=8)
                 axis.tick_params(axis="y", labelsize=8)
                 self._plot_channel_by_axis[axis] = channel_index
+                self._plot_source_by_axis[axis] = (
+                    registration.dataset.dataset_id, channel_index, None
+                )
                 self._cursor_lines[axis] = axis.axvline(
                     0,
                     color="tab:orange",
@@ -3875,27 +4228,118 @@ class MainWindow(QMainWindow):
                     alpha=0.8,
                     visible=False,
                 )
-                if row == count - 1:
+                if row == active_count - 1:
                     axis.set_xlabel(x_label)
+                axes.append(axis)
+
+            for row, (subplot, source) in enumerate(visible_subplots, start=active_count):
+                axis = self.figure.add_subplot(total_axes, 1, row + 1)
+                source_summary = source.prepared.exploration.summary
+                source_x_label, source_y_label = plot_axis_labels(source_summary)
+                source_rate_entry = source_summary.metadata["sampling_rate_hz"]
+                source_rate = (
+                    float(source_rate_entry.value)
+                    if source_rate_entry.status is MetadataStatus.CONFIRMED
+                    and source_rate_entry.value is not None
+                    else None
+                )
+                rendered = self._render_subplot_axis(subplot, source, plot_width)
+                x_values = (
+                    rendered.sample_indices / source_rate
+                    if source_rate is not None
+                    else rendered.sample_indices
+                )
+                axis.plot(x_values, rendered.values, linewidth=0.65)
+                axis.set_title(
+                    f"{source.label} · Channel {subplot.channel_index}",
+                    loc="left",
+                    fontsize=8,
+                    pad=1,
+                )
+                axis.set_ylabel(source_y_label)
+                left = subplot.window.start / source_rate if source_rate else subplot.window.start
+                right = subplot.window.stop / source_rate if source_rate else subplot.window.stop
+                axis.set_xlim(left, right)
+                axis.set_xlabel(source_x_label)
+                axis.tick_params(axis="x", labelsize=8)
+                axis.tick_params(axis="y", labelsize=8)
+                self._plot_source_by_axis[axis] = (
+                    source.source_id, subplot.channel_index, subplot.plot_id
+                )
+                self._cursor_lines[axis] = axis.axvline(
+                    0,
+                    color="tab:orange",
+                    linewidth=0.8,
+                    linestyle="--",
+                    alpha=0.8,
+                    visible=False,
+                )
                 axes.append(axis)
 
         if axes:
             for axis in axes:
                 axis.callbacks.connect("xlim_changed", self._on_plot_limits_changed)
         self._updating_plot = False
-        if len(selected_channels) > 1:
+        if len(selected_channels) > 1 and not visible_subplots:
             self.figure.supylabel(y_label)
         figure_width = max(4.0, self.canvas.width() / self.figure.dpi)
         self.figure.set_size_inches(
-            figure_width, max(3.2, len(selected_channels) * 1.15), forward=True
+            figure_width, max(3.2, len(axes) * 1.15), forward=True
         )
-        self.canvas.setMinimumHeight(max(280, len(selected_channels) * 135))
+        self.canvas.setMinimumHeight(max(280, len(axes) * 135))
         self.figure.subplots_adjust(left=0.085, right=0.995, top=0.985, bottom=0.075, hspace=0.18)
         self.navigation_toolbar.update()
         self._refresh_detection_artists()
         self._refresh_selection_artists()
         self.canvas.draw_idle()
         self._sync_mua_from_navigation()
+
+    def _render_subplot_axis(
+        self,
+        subplot: SignalSubplot,
+        source: SignalSource,
+        pixel_width: int,
+    ) -> RenderedSignal:
+        """Return a display-only bounded render for one independent subplot."""
+        window = subplot.window
+        if window.stop > source.sample_count:
+            window = SampleWindow(0, source.sample_count)
+            subplot.window = window
+        key = (
+            id(source.prepared.exploration),
+            subplot.channel_index,
+            window.start,
+            window.stop,
+            int(pixel_width),
+        )
+        cached = self._subplot_render_cache.get(subplot.plot_id)
+        if cached is None or cached[0] != key:
+            rendered = render_exploration_signal(
+                source.prepared.exploration,
+                channel_index=subplot.channel_index,
+                start_sample=window.start,
+                stop_sample=window.stop,
+                pixel_width=pixel_width,
+            )
+            self._subplot_render_cache[subplot.plot_id] = (key, rendered)
+            return rendered
+        return cached[1]
+
+    @staticmethod
+    def _subplot_window_for_axis(axis, source: SignalSource) -> SampleWindow:
+        """Map an axis viewport to a clipped half-open original-sample window."""
+        summary = source.prepared.exploration.summary
+        rate = summary.metadata["sampling_rate_hz"]
+        sampling_rate = (
+            float(rate.value)
+            if rate.status is MetadataStatus.CONFIRMED and rate.value is not None
+            else None
+        )
+        left, right = sorted(float(value) for value in axis.get_xlim())
+        scale = sampling_rate if sampling_rate is not None else 1.0
+        start = max(0, min(source.sample_count - 1, math.floor(left * scale)))
+        stop = max(start + 1, min(source.sample_count, math.ceil(right * scale)))
+        return SampleWindow(start, stop)
 
     def _sync_mua_from_navigation(self) -> None:
         if not self._mua_selection_views or not self.mua_figure.axes or self.navigation_state is None:
@@ -3937,8 +4381,44 @@ class MainWindow(QMainWindow):
     def _on_cursor_motion(self, event) -> None:
         if self._plot_pan_drag is not None:
             return
+        source_selection = self._plot_source_by_axis.get(event.inaxes)
         channel_index = self._plot_channel_by_axis.get(event.inaxes)
-        if channel_index is None or event.xdata is None or self.active_dataset is None:
+        if source_selection is None or event.xdata is None:
+            self._hide_cursor_readout()
+            return
+        source_id, source_channel, subplot_id = source_selection
+        if subplot_id is not None:
+            try:
+                source = self.signal_sources.get(source_id)
+                readout = read_original_sample(
+                    source.prepared.exploration,
+                    channel_index=source_channel,
+                    axis_coordinate=float(event.xdata),
+                )
+            except (SignalSourceError, TypeError, ValueError, IndexError):
+                self._hide_cursor_readout()
+                return
+            line = self._cursor_lines.get(event.inaxes)
+            if line is not None:
+                x_position = (
+                    readout.time_seconds
+                    if readout.time_seconds is not None else readout.sample_index
+                )
+                line.set_xdata([x_position, x_position])
+                line.set_visible(True)
+            message = (
+                f"{source.label} | Channel {readout.channel_index} | "
+                f"sample {readout.sample_index} | value {readout.value:g}"
+            )
+            units = source.prepared.exploration.summary.metadata["units"]
+            if units.value is not None and units.status is not MetadataStatus.UNKNOWN:
+                message += f" {units.value}"
+            if readout.time_seconds is not None:
+                message += f" | t={readout.time_seconds:.9g} s"
+            self.statusBar().showMessage(message)
+            self.canvas.draw_idle()
+            return
+        if channel_index is None or self.active_dataset is None:
             self._hide_cursor_readout()
             return
         if self._interval_drag_start is not None:
@@ -3998,7 +4478,45 @@ class MainWindow(QMainWindow):
         self.canvas.draw_idle()
 
     def _on_plot_limits_changed(self, axis) -> None:
-        if self._updating_plot or self.navigation_state is None:
+        if self._updating_plot:
+            return
+        source_selection = self._plot_source_by_axis.get(axis)
+        if source_selection is None:
+            return
+        source_id, _channel_index, subplot_id = source_selection
+        if subplot_id is not None:
+            try:
+                source = self.signal_sources.get(source_id)
+                subplot = next(
+                    item for item in self.signal_subplots
+                    if item.plot_id == subplot_id
+                )
+                new_window = self._subplot_window_for_axis(axis, source)
+            except (SignalSourceError, StopIteration, ValueError):
+                return
+            if new_window != subplot.window:
+                subplot.window = new_window
+                self._subplot_render_cache.pop(subplot.plot_id, None)
+                rendered = self._render_subplot_axis(
+                    subplot, source, self._available_plot_width()
+                )
+                rate_entry = source.prepared.exploration.summary.metadata[
+                    "sampling_rate_hz"
+                ]
+                rate = (
+                    float(rate_entry.value)
+                    if rate_entry.status is MetadataStatus.CONFIRMED
+                    and rate_entry.value is not None
+                    else None
+                )
+                x_values = (
+                    rendered.sample_indices / rate
+                    if rate is not None else rendered.sample_indices
+                )
+                if axis.lines:
+                    axis.lines[0].set_data(x_values, rendered.values)
+            return
+        if self.navigation_state is None or self.active_dataset is None:
             return
         summary = self.active_dataset.exploration.summary
         rate = summary.metadata["sampling_rate_hz"]
@@ -4033,7 +4551,9 @@ class MainWindow(QMainWindow):
             left = window.start / sampling_rate if sampling_rate else window.start
             right = window.stop / sampling_rate if sampling_rate else window.stop
             self._updating_plot = True
-            for current_axis in self.figure.axes:
+            # This control links channels of the active analysis source only.
+            # Independent modalities keep their own physical-time viewport.
+            for current_axis in self._plot_channel_by_axis:
                 current_axis.set_xlim(left, right)
             self._updating_plot = False
         self._update_rendered_lines()
@@ -4096,6 +4616,35 @@ class MainWindow(QMainWindow):
             left = window.start / confirmed_rate if confirmed_rate else window.start
             right = window.stop / confirmed_rate if confirmed_rate else window.stop
             axis.set_xlim(left, right)
+        for axis, (source_id, _channel, subplot_id) in self._plot_source_by_axis.items():
+            if subplot_id is None:
+                continue
+            try:
+                source = self.signal_sources.get(source_id)
+                subplot = next(
+                    item for item in self.signal_subplots
+                    if item.plot_id == subplot_id
+                )
+            except (SignalSourceError, StopIteration):
+                continue
+            rendered = self._render_subplot_axis(
+                subplot, source, plot_width
+            )
+            rate_entry = source.prepared.exploration.summary.metadata[
+                "sampling_rate_hz"
+            ]
+            source_rate = (
+                float(rate_entry.value)
+                if rate_entry.status is MetadataStatus.CONFIRMED
+                and rate_entry.value is not None
+                else None
+            )
+            x_values = (
+                rendered.sample_indices / source_rate
+                if source_rate is not None else rendered.sample_indices
+            )
+            if axis.lines:
+                axis.lines[0].set_data(x_values, rendered.values)
         self._updating_plot = False
         self._refresh_detection_artists()
         self.canvas.draw_idle()
@@ -4832,12 +5381,19 @@ class MainWindow(QMainWindow):
             return
 
         # Only after the full preflight succeeds do we replace the active project.
-        if self.active_registration is not None:
+        had_registered_sources = bool(self.signal_sources.values())
+        self.signal_sources.clear()
+        self.signal_subplots.clear()
+        self._subplot_render_cache.clear()
+        if self.active_registration is not None and not had_registered_sources:
+            # Older or externally supplied active datasets may not have a source
+            # wrapper; clear() handles all registrations created by this window.
             try:
                 self.dataset_store.unregister(self.active_registration.session_handle)
             except DatasetAccessError:
-                pass
-        elif self.active_dataset is not None:
+                if self.active_dataset is not None:
+                    self.active_dataset.close()
+        elif self.active_dataset is not None and self.active_registration is None:
             self.active_dataset.close()
         self.active_dataset = None
         self.active_registration = None
@@ -9170,13 +9726,17 @@ class MainWindow(QMainWindow):
                 return
             if answer == QMessageBox.No:
                 self._discard_quick_session()
-        if self.active_registration is not None:
+        had_registered_sources = bool(self.signal_sources.values())
+        self.signal_sources.clear()
+        self.signal_subplots.clear()
+        self._subplot_render_cache.clear()
+        if self.active_registration is not None and not had_registered_sources:
             try:
                 self.dataset_store.unregister(self.active_registration.session_handle)
             except DatasetAccessError:
                 if self.active_dataset is not None:
                     self.active_dataset.close()
-        elif self.active_dataset is not None:
+        elif self.active_dataset is not None and self.active_registration is None:
             self.active_dataset.close()
         self.active_dataset = None
         self.active_registration = None
