@@ -21,6 +21,14 @@ These estimator and peak conventions are not interchangeable. Ground-truth evalu
 
 Waveforms are extracted around detector event samples with explicit windows; incomplete boundary events are excluded. ISI is descriptive and may combine events that do not represent one sorted neuron; short intervals are not proof of refractory violations. MUAtrace is the implemented calcMUA activity estimate, not a sorted single-neuron firing rate. Averaging requires compatible trace artifacts and does not establish an independent population estimate.
 
+### Continuous-signal filtering
+
+`neuroscope.signal.filter` is a non-destructive operation for one or more selected channels and a half-open source-sample interval. High-pass, low-pass, and band-pass filters use SciPy Butterworth second-order sections; notch filtering uses SciPy `iirnotch` converted to second-order sections. The researcher supplies every design parameter, including cutoff(s), Butterworth order, or notch frequency and Q. Sampling rate and continuous signal kind must be confirmed; frequencies at or above Nyquist are rejected. Units remain as supplied or unknown.
+
+Causal mode uses one forward `sosfilt` pass with zero initial state at the selected interval's first sample. Zero-phase mode uses SciPy's forward-backward `sosfiltfilt` with odd extension and its default pad length; a selected interval no longer than that pad length is rejected. The operation reads no samples outside the approved interval, so its edge behavior is local to that interval. For large inputs, channels are processed one at a time and output is written to a project-owned memory-mapped artifact. The selected interval for each channel is materialized for SciPy filtering; zero-phase mode is not streamed in chunks because doing so would change the established boundary procedure. The artifact is a derived source with the original sample-rate grid and an explicit source interval mapping; the input data are not modified.
+
+Automated tests cover frequency-component attenuation/preservation, all four filter families, modes, Nyquist and short-window rejection, multi-channel selection, a lazy source's bounded channel/window read, source preservation, approval, artifact persistence and lineage. This is software-level synthetic evidence only. No biological benefit, best filter choice, numerical equivalence to another package, or requirement to filter before spike analysis is established.
+
 ### calcMUA provenance and numerical parity
 
 The calcMUA scientific method was developed by Dr. Cecilia Herbert. Fiamma Liz Leites independently wrote the MATLAB implementation `calcmua_verFi.m` using Herbert's algorithm as a methodological reference. NeuroScope's Python implementation is separate and based on Leites' MATLAB implementation. The calculation is used in the Herbert/Leites coauthored preprint cited in the [README](../README.md); the preprint is not presented as publication of Herbert's original source code or as the first introduction of the method. Dr. Herbert is not represented as a NeuroScope code author or endorser.
@@ -46,4 +54,5 @@ MATLAB v7.3 tests use synthetic HDF5 fixtures. A genuine MATLAB-generated v7.3 f
 - Genuine MATLAB-generated v7.3 inspection and selected-window workflow testing.
 - MATLAB-output parity testing for calcMUA.
 - Scientific review of detector behavior and thresholds on appropriate, authorized biological recordings.
+- Researcher review of filter selection, edge behavior, and comparison of original versus filtered signals on authorized data and the target Windows display.
 - Human review of AI-generated summaries and any provider-dependent recommendations.

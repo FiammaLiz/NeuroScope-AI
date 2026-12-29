@@ -52,4 +52,4 @@ Provider adapters translate provider-neutral conversation/tool contracts. Local 
 
 ## Planned architecture
 
-Future epochs, filters, event methods, external sorted-unit imports, population models, broader multimodal alignment, and generated analyses require their own typed contracts and validation. They are not implied by the current registry or by the Analysis Library's planned descriptions. A future method should be implemented once in the scientific engine and exposed through application interfaces by its contract rather than duplicated inside UI code.
+Future epochs, additional event methods, external sorted-unit imports, population models, broader multimodal alignment, and generated analyses require their own typed contracts and validation. Explicit continuous-signal filtering is implemented as a registered operation with project-owned artifacts; filtering is not implied for other methods. Planned Analysis Library descriptions do not execute. A future method should be implemented once in the scientific engine and exposed through application interfaces by its contract rather than duplicated inside UI code.

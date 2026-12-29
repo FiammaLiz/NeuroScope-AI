@@ -21,9 +21,9 @@ The Analysis Library exposes registered operations and implemented display workf
 
 ## Milestone 2 — Signal processing and acoustic analysis
 
-**Status: next milestone.** Existing oscillogram, spectrogram, RMS envelope, Hilbert envelope, and explicitly associated imported-envelope views remain available. They are display operations and do not imply calibrated sound pressure or a general acoustic feature analysis suite.
+**Status: partially implemented.** Existing oscillogram, spectrogram, RMS envelope, Hilbert envelope, and explicitly associated imported-envelope views remain available. They are display operations and do not imply calibrated sound pressure or a general acoustic feature analysis suite. A versioned filtering operation supports explicit high-pass, low-pass, band-pass, and notch designs for confirmed continuous signals. It preserves the source, uses a project artifact, and records causal/zero-phase mode and boundary behavior. This operation is available when its metadata and parameter requirements are met; it is not required before other analyses.
 
-Potential scientific operations include explicit high-pass, low-pass, band-pass, and notch filters; LFP extraction; acoustic onset/offset detection; periodicity and event segmentation; fundamental-frequency and harmonic characterization; spectral entropy; power spectral density; and configurable behavioral feature extraction. Each method needs an explicit contract for units, parameters, phase, boundaries, time coordinates, output semantics, and provenance. Filtering is not a universal prerequisite for existing detectors.
+Next candidates include LFP extraction; acoustic onset/offset detection; periodicity and event segmentation; fundamental-frequency and harmonic characterization; spectral entropy; power spectral density; and configurable behavioral feature extraction. Each method needs an explicit contract for units, parameters, phase, boundaries, time coordinates, output semantics, and provenance. Filtering is not a universal prerequisite for existing detectors.
 
 ## Milestone 3 — Epoch collections and event-based neuroscience
 

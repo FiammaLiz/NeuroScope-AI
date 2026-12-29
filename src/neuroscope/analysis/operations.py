@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from ..artifacts import ISIArtifactStore, WaveformArtifactStore
 from ..data_access import DatasetAccessError, DatasetStore, ResolvedSignalData
 from ..exploration import MetadataStatus
+from ..filter_artifacts import FilterArtifactStore
 from ..mua_artifacts import MUAArtifactStore
 from .contracts import (
     DataReference,
@@ -486,6 +487,7 @@ class OperationRuntimeContext:
     artifact_store: WaveformArtifactStore | None
     isi_artifact_store: ISIArtifactStore | None
     mua_artifact_store: MUAArtifactStore | None
+    filter_artifact_store: FilterArtifactStore | None
     execution_id: str
     started_at_utc: datetime
     approval_id: str = ""
@@ -509,6 +511,7 @@ class OperationRunner:
         artifact_store: WaveformArtifactStore | None = None,
         isi_artifact_store: ISIArtifactStore | None = None,
         mua_artifact_store: MUAArtifactStore | None = None,
+        filter_artifact_store: FilterArtifactStore | None = None,
     ) -> None:
         if not isinstance(registry, OperationRegistry):
             raise TypeError("registry must be an OperationRegistry.")
@@ -526,11 +529,16 @@ class OperationRunner:
             mua_artifact_store, MUAArtifactStore
         ):
             raise TypeError("mua_artifact_store must be an MUAArtifactStore or None.")
+        if filter_artifact_store is not None and not isinstance(
+            filter_artifact_store, FilterArtifactStore
+        ):
+            raise TypeError("filter_artifact_store must be a FilterArtifactStore or None.")
         self._registry = registry
         self._data_store = data_store
         self._artifact_store = artifact_store
         self._isi_artifact_store = isi_artifact_store
         self._mua_artifact_store = mua_artifact_store
+        self._filter_artifact_store = filter_artifact_store
         self._runner_token = object()
 
     def prepare(
@@ -697,6 +705,7 @@ class OperationRunner:
                 self._artifact_store,
                 self._isi_artifact_store,
                 self._mua_artifact_store,
+                self._filter_artifact_store,
                 execution_id,
                 started,
                 approved.approval_id,

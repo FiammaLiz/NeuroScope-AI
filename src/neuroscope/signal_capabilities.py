@@ -98,6 +98,14 @@ _OPERATION_COMPATIBILITY: dict[
         ("persistent-mua-trace-artifact",),
         ("two or more explicitly selected compatible MUAtrace artifacts",),
     ),
+    "neuroscope.signal.filter": (
+        (
+            "raw_voltage", "lfp", "eeg", "ecg", "audio",
+            "acoustic_envelope", "mua", "behavioral", "other",
+        ),
+        ("continuous-signal",),
+        (),
+    ),
 }
 
 

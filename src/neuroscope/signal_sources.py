@@ -29,6 +29,8 @@ class SignalSource:
     source_id: str
     prepared: PreparedDataset
     registration: DatasetRegistration
+    sample_origin: int = 0
+    source_channel_indices: tuple[int, ...] | None = None
 
     @property
     def label(self) -> str:
@@ -58,6 +60,14 @@ class SignalSource:
     def channel_indices(self) -> tuple[int, ...]:
         """Return integer channel identities in confirmed orientation order."""
         return tuple(range(self.channel_count))
+
+    def source_channel(self, channel_index: int) -> int:
+        """Return the immediate source channel represented by this channel."""
+        if not 0 <= channel_index < self.channel_count:
+            raise SignalSourceError("channel index is outside this source.")
+        if self.source_channel_indices is None:
+            return channel_index
+        return self.source_channel_indices[channel_index]
 
     @property
     def channel_count(self) -> int:
@@ -162,17 +172,32 @@ class SignalSourceRegistry:
         self._data_store = data_store
         self._sources: dict[str, SignalSource] = {}
 
-    def register(self, prepared: PreparedDataset) -> SignalSource:
+    def register(
+        self,
+        prepared: PreparedDataset,
+        *,
+        sample_origin: int = 0,
+        source_channel_indices: tuple[int, ...] | None = None,
+    ) -> SignalSource:
         """Register an additional prepared source without replacing other ones."""
         if not isinstance(prepared, PreparedDataset):
             raise TypeError("prepared must be a PreparedDataset.")
+        if isinstance(sample_origin, bool) or not isinstance(sample_origin, int) or sample_origin < 0:
+            raise ValueError("sample_origin must be a non-negative integer.")
+        if source_channel_indices is not None and (
+            len(source_channel_indices) != prepared.exploration.summary.channel_count
+            or any(isinstance(item, bool) or not isinstance(item, int) or item < 0 for item in source_channel_indices)
+        ):
+            raise ValueError("source channel mapping must match the prepared channel count.")
         source_id = prepared.profile.dataset_id
         if source_id in self._sources:
             raise SignalSourceError(
                 f"source {source_id!r} is already registered; reuse or replace it explicitly."
             )
         registration = self._data_store.register(prepared.exploration)
-        source = SignalSource(source_id, prepared, registration)
+        source = SignalSource(
+            source_id, prepared, registration, sample_origin, source_channel_indices
+        )
         self._sources[source_id] = source
         return source
 

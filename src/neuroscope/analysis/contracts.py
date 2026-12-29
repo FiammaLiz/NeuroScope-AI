@@ -85,6 +85,7 @@ class OperationRuntimeAccess(Protocol):
     artifact_store: Any | None
     isi_artifact_store: Any | None
     mua_artifact_store: Any | None
+    filter_artifact_store: Any | None
     execution_id: str
     started_at_utc: Any
     approval_id: str

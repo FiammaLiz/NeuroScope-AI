@@ -72,6 +72,7 @@ _OPERATION_ACTIONS = {
     "neuroscope.spike.analyze-isi": "isi",
     "neuroscope.mua.calc-mua": "mua",
     "neuroscope.mua.average-traces": "mua",
+    "neuroscope.signal.filter": "filter",
 }
 
 
@@ -82,6 +83,7 @@ _OPERATION_CATEGORIES = {
     "neuroscope.spike.analyze-isi": "Electrophysiology",
     "neuroscope.mua.calc-mua": "Electrophysiology",
     "neuroscope.mua.average-traces": "Electrophysiology",
+    "neuroscope.signal.filter": "Signal processing",
 }
 
 
@@ -346,10 +348,17 @@ def analysis_library_entries(
     workflows: tuple[AnalysisLibraryEntry, ...] = (),
 ) -> tuple[AnalysisLibraryEntry, ...]:
     """Combine implementation-derived entries with informational future items."""
+    registered_ids = {
+        definition.operation_id for definition in operation_registry.list_operations()
+    }
+    planned = tuple(
+        item for item in _PLANNED_ENTRIES
+        if not (item.entry_id == "signal.filtering" and "neuroscope.signal.filter" in registered_ids)
+    )
     entries = [
         *_display_library_entries(capability_registry),
         *operation_library_entries(operation_registry, capability_registry),
-        *_PLANNED_ENTRIES,
+        *planned,
     ]
     entries.extend(workflows)
     identifiers = [entry.entry_id for entry in entries]

@@ -19,7 +19,7 @@ Do not assume modalities share sample rates, units, clock origins, or event defi
 
 ### Exploration and preprocessing
 
-Inspect dimensions, channels, timestamps, events, gaps, and uncertain metadata; visualize continuous segments and compare signals. Candidate operations include filtering, normalization, baseline correction, artifact marking, resampling, segmentation, and raw/processed comparison. Preserve operation order and parameters; distinguish causal and zero-phase filtering. Never silently replace or discard artifacts. Cutoffs must respect rate and Nyquist limits.
+Inspect dimensions, channels, timestamps, events, gaps, and uncertain metadata; visualize continuous segments and compare signals. The current filter operation supports explicit high-pass, low-pass, band-pass, and notch designs for confirmed continuous signals. Further transformations may include normalization, baseline correction, artifact marking, resampling, and segmentation. Preserve operation order and parameters; distinguish causal and zero-phase filtering. Never silently replace or discard artifacts. Cutoffs must respect rate and Nyquist limits.
 
 ### Spike detection and quality
 
@@ -63,7 +63,7 @@ MATLAB v7.3 behavior is tested using synthetic HDF5 fixtures; no genuine MATLAB-
 
 ### Planned or deferred
 
-PSTH, general filtering, acoustic/behavioral feature analysis beyond current display transforms, verified shared-acquisition synchronization, sorted-unit interoperability, advanced population/statistical analyses, OCR, embedding/vector retrieval, broad full-text literature synthesis, and generated analysis modules are not implemented as general capabilities. Relative-time viewport linking is not acquisition synchronization. Candidate methods elsewhere in this document describe research scope, not available operations.
+PSTH, signal transformations beyond the explicit high-pass, low-pass, band-pass, and notch filters, acoustic/behavioral feature analysis beyond current display transforms, verified shared-acquisition synchronization, sorted-unit interoperability, advanced population/statistical analyses, OCR, embedding/vector retrieval, broad full-text literature synthesis, and generated analysis modules are not implemented as general capabilities. Relative-time viewport linking is not acquisition synchronization. Candidate methods elsewhere in this document describe research scope, not available operations.
 
 Every composable operation should declare inputs and required metadata; parameters and validation; outputs and output metadata; warnings and limitations; provenance; and dependencies on prior operations. Pipelines should be reusable across interfaces without duplicating algorithms. Intermediate outputs should be inspectable. Reuse unaffected upstream results when valid, and consider segmented visualization/lazy loading for large recordings; profile before selecting optimizations.
 

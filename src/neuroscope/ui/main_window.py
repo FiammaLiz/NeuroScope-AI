@@ -78,6 +78,13 @@ from ..analysis.contracts import (
     ReproducibilityInfo,
     SampleInterval,
 )
+from ..analysis.filtering import OPERATION_ID as SIGNAL_FILTER_ID
+from ..analysis.filtering import (
+    SignalFilterInput,
+    SignalFilterOutput,
+    SignalFilterParameters,
+    register_signal_filter,
+)
 from ..analysis.isi_operation import (
     ISIInput,
     ISIOutput,
@@ -171,6 +178,7 @@ from ..dataset_loading import (
     plot_axis_labels,
     prepare_dataset,
 )
+from ..domain import DatasetMetadata, DatasetProfile
 from ..exploration import DatasetExploration, MetadataStatus, SampleWindow
 from ..mat_setup import (
     MatVariable,
@@ -210,6 +218,7 @@ from .appearance import (
 from .audio_plot_dialog import AudioPlotChoice, AudioPlotDialog
 from .context_help import ContextHelpButton
 from .dataset_setup import DatasetSetupWizard
+from .filter_dialog import FilterConfigurationDialog
 from .interactive_preview import isi_preview, mua_preview, waveform_preview
 from .mua_export import export_mua_csv
 from .scientific_selection import ScientificSelectionState
@@ -749,6 +758,7 @@ class MainWindow(QMainWindow):
         register_isi_analysis(self.operation_registry)
         register_calc_mua(self.operation_registry)
         register_mua_average(self.operation_registry)
+        register_signal_filter(self.operation_registry)
         self.signal_capability_registry = SignalCapabilityRegistry(
             self.operation_registry.list_operations()
         )
@@ -2397,6 +2407,9 @@ class MainWindow(QMainWindow):
         if entry.status is not LibraryStatus.AVAILABLE:
             return
         action = entry.action_key
+        if action == "filter":
+            self._open_filter_configuration()
+            return
         if action in {
             "detections", "waveforms", "isi", "mua", "spectrogram", "envelope"
         }:
@@ -2424,6 +2437,194 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             "This implemented capability has no workspace route yet.", 5000
         )
+
+    def _source_for_filter_configuration(self) -> SignalSource:
+        """Resolve the explicitly selected configured signal for filtering."""
+        current = self.dataset_explorer.currentItem()
+        kind = current.data(0, Qt.UserRole + 1) if current is not None else None
+        if kind == "subplot":
+            return self.signal_sources.get(current.data(0, Qt.UserRole + 2))
+        if kind == "variable":
+            if self._mat_setup_path is None:
+                raise ValueError("The configured MATLAB source is no longer available.")
+            name = current.data(0, Qt.UserRole)
+            setup = next(item for item in self._mat_setups if item.variable.name == name)
+            return self._load_configured_signal_source(self._mat_setup_path, setup)
+        if self.active_registration is not None:
+            return self.signal_sources.get(self.active_registration.dataset.dataset_id)
+        raise ValueError("Load and configure a continuous signal before filtering.")
+
+    def _open_filter_configuration(self) -> None:
+        """Present the filter setup for the selected source; execution stays in the runner."""
+        try:
+            source = self._source_for_filter_configuration()
+            if self.store is None:
+                self._ensure_quick_session()
+            kind = source.profile.metadata.signal_kind
+            if kind is None or kind.casefold() in {
+                "spike_times", "event_ids", "events", "timestamps", "event_timestamps"
+            }:
+                raise ValueError(
+                    "Filtering requires a confirmed continuous signal type; discrete event data are unsupported."
+                )
+            selected = ()
+            interval = SampleWindow(0, source.sample_count)
+            if self.active_registration is not None and source.source_id == self.active_registration.dataset.dataset_id:
+                channel = self.channel_box.currentData()
+                if channel is not None:
+                    selected = (int(channel),)
+                if self.navigation_state is not None:
+                    current = self.navigation_state.visible_window
+                    if current.stop <= source.sample_count:
+                        interval = current
+            dialog = FilterConfigurationDialog(
+                source,
+                default_channels=selected,
+                default_interval=interval,
+                parent=self,
+            )
+            if dialog.exec() != QDialog.Accepted:
+                return
+            self._execute_signal_filter(
+                source,
+                dialog.selected_channels(),
+                dialog.selected_interval(),
+                dialog.parameters(),
+            )
+        except (StopIteration, OSError, TypeError, ValueError, SignalSourceError) as exc:
+            QMessageBox.warning(self, "Filter unavailable", str(exc))
+
+    def _execute_signal_filter(
+        self,
+        source: SignalSource,
+        channels: tuple[int, ...],
+        interval: SampleWindow,
+        parameters: SignalFilterParameters,
+    ) -> None:
+        """Prepare and approve one exact user-requested filter execution."""
+        if not channels:
+            QMessageBox.warning(self, "Filter unavailable", "Select at least one channel.")
+            return
+        if self.store is None:
+            try:
+                self._ensure_quick_session()
+            except OSError as exc:
+                QMessageBox.critical(self, "Session storage unavailable", str(exc))
+                return
+        try:
+            reference = source.registration.reference(
+                channels, SampleInterval(start=interval.start, stop=interval.stop)
+            )
+            summary = source.prepared.exploration.summary
+            metadata = tuple(
+                MetadataSnapshot(
+                    name=name,
+                    value=summary.metadata[name].value,
+                    status=summary.metadata[name].status,
+                )
+                for name in ("signal_kind", "sampling_rate_hz", "units", "filtering_description")
+            )
+            prepared = self.operation_runner.prepare(
+                SIGNAL_FILTER_ID,
+                "1.0.0",
+                SignalFilterInput(signal=reference),
+                parameters,
+                context=OperationContext(
+                    dataset_reference=reference.dataset,
+                    metadata=metadata,
+                    selected_channels=channels,
+                    sample_interval=reference.sample_interval,
+                ),
+            )
+            approved = self.operation_runner.approve(
+                prepared, approved_by="researcher_manual_action"
+            )
+        except (TypeError, ValueError, PermissionError) as exc:
+            QMessageBox.warning(self, "Filter unavailable", str(exc))
+            return
+        self.operation_review.setPlainText(
+            f"Filtering {source.label}\nChannels: {channels}\n"
+            f"Source sample interval: [{interval.start}, {interval.stop})\n"
+            f"Parameters: {parameters.model_dump_json()}\n"
+            + "\n".join(prepared.warnings)
+        )
+        self._launch_approved_operations((approved,), manual_action=True)
+
+    def _register_filtered_signal(self, record: ExecutionRecord) -> SignalSource:
+        """Expose a successful project artifact as a separate synchronized source."""
+        if self.store is None or not isinstance(record.output, SignalFilterOutput):
+            raise ValueError("the filtered-signal artifact or active project is unavailable.")
+        output = record.output
+        source = self.signal_sources.get(output.dataset_id)
+        artifact = self.store.filter_artifacts.open(output.artifact_reference)
+        try:
+            manifest = artifact.manifest
+            signal = artifact.signal
+            artifact_id = str(manifest["artifact_id"])
+            profile_metadata = DatasetMetadata(
+                sampling_rate_hz=output.sampling_rate_hz,
+                units=output.units,
+                signal_kind=output.signal_kind,
+                channel_axis=0,
+                time_axis=1,
+                filtering_description=str(manifest["filtering_description"]),
+                notes=(
+                    f"Derived from {output.dataset_id}; source interval "
+                    f"[{output.sample_interval.start}, {output.sample_interval.stop})."
+                ),
+            )
+            metadata_status = {
+                "sampling_rate_hz": output.sampling_rate_status,
+                "signal_kind": output.signal_kind_status,
+                "units": output.units_status,
+                "filtering_description": MetadataStatus.CONFIRMED,
+            }
+            confirmed = ["channel_axis", "time_axis"]
+            inferred: list[str] = []
+            unknown: list[str] = []
+            for name, status in metadata_status.items():
+                (confirmed if status is MetadataStatus.CONFIRMED else
+                 inferred if status is MetadataStatus.INFERRED else unknown).append(name)
+            data_path = self.store.filter_artifacts.root / artifact_id / "signal.npy"
+            profile = DatasetProfile(
+                dataset_id=output.derived_dataset_id,
+                name=f"Filtered {output.filter_type} — {source.label}",
+                source_path=str(data_path),
+                file_format="neuroscope-filtered-signal-v1",
+                shape=list(signal.shape),
+                dtype=str(signal.dtype),
+                metadata=profile_metadata,
+                confirmed_fields=confirmed,
+                inferred_fields=inferred,
+                unknown_fields=unknown,
+            )
+            prepared = PreparedDataset(
+                path=data_path,
+                array=signal,
+                profile=profile,
+                exploration=DatasetExploration(signal, profile),
+            )
+            source_channels = tuple(
+                source.source_channel(channel) for channel in output.source_channels
+            )
+            derived = self.signal_sources.register(
+                prepared,
+                sample_origin=source.sample_origin + output.sample_interval.start,
+                source_channel_indices=source_channels,
+            )
+        except Exception:
+            artifact.close()
+            raise
+        # DatasetExploration now owns the mmap and closes it if the session
+        # registration is unloaded. Keep the file-backed array available to views.
+        for channel_index in derived.channel_indices:
+            self.signal_subplots.append(
+                SignalSubplot.for_source(derived, channel_index, position="bottom")
+            )
+        self.workspace_tabs.setCurrentIndex(0)
+        self._refresh_dataset_explorer()
+        self._redraw_navigation_view()
+        return derived
 
     def _open_analysis_launcher(self, action_name: str) -> None:
         """Open an existing analysis context without duplicating its controls."""
@@ -3365,8 +3566,12 @@ class MainWindow(QMainWindow):
         rate = self._confirmed_sampling_rate(source.source_id)
         if limits is None or rate is None:
             return False
+        origin_s = source.sample_origin / rate
         window = self._window_from_relative_time(
-            *limits, rate, source.sample_count
+            limits[0] - origin_s,
+            limits[1] - origin_s,
+            rate,
+            source.sample_count,
         )
         # Keep transformed source reads bounded even if the active signal is
         # longer. The shared x limits remain the requested physical-time view.
@@ -4329,6 +4534,7 @@ class MainWindow(QMainWindow):
             artifact_store=store.artifacts,
             isi_artifact_store=store.isi_artifacts,
             mua_artifact_store=store.mua_artifacts,
+            filter_artifact_store=store.filter_artifacts,
         )
         self.pipeline_service = PipelineExecutionService(
             self.operation_registry, self.operation_runner, self.dataset_store
@@ -5555,19 +5761,28 @@ class MainWindow(QMainWindow):
             if units.value is not None and units.status is not MetadataStatus.UNKNOWN
             else "unknown units"
         )
-        title = f"{source.label} · Ch {subplot.channel_index} · {subplot.representation}"
+        source_channel = source.source_channel(subplot.channel_index)
+        channel_label = (
+            f"Ch {subplot.channel_index} (source Ch {source_channel})"
+            if source.source_channel_indices is not None
+            else f"Ch {subplot.channel_index}"
+        )
+        title = f"{source.label} · {channel_label} · {subplot.representation}"
         start, stop = subplot.window.start, subplot.window.stop
         if subplot.representation in {"trace", "oscillogram", "imported_envelope"}:
             rendered = self._render_subplot_axis(subplot, source, pixel_width)
-            x_values = rendered.sample_indices / rate if rate else rendered.sample_indices
+            sample_indices = rendered.sample_indices + source.sample_origin
+            x_values = sample_indices / rate if rate else sample_indices
             axis.plot(x_values, rendered.values, linewidth=0.65)
             _source_time, y_label = plot_axis_labels(summary)
             if subplot.representation == "imported_envelope":
                 title += " · imported envelope"
             axis.set_ylabel(y_label)
-            x_label = "Time from this source's sample 0 (s)" if rate else "Source sample index"
-            left = start / rate if rate else start
-            right = stop / rate if rate else stop
+            x_label = "Time from source sample 0 (s)" if rate else "Source sample index"
+            left_sample = start + source.sample_origin
+            right_sample = stop + source.sample_origin
+            left = left_sample / rate if rate else left_sample
+            right = right_sample / rate if rate else right_sample
             axis.set_xlim(left, right)
             axis_title = axis.set_title(title, loc="left", fontsize=8, pad=3)
             axis_title.set_wrap(True)
@@ -5584,7 +5799,11 @@ class MainWindow(QMainWindow):
                 0.5, 0.5, "Calculating display representation…",
                 ha="center", va="center", transform=axis.transAxes,
             )
-            axis.set_xlim(start / rate if rate else start, stop / rate if rate else stop)
+            offset = source.sample_origin
+            axis.set_xlim(
+                (start + offset) / rate if rate else start + offset,
+                (stop + offset) / rate if rate else stop + offset,
+            )
             axis_title = axis.set_title(title, loc="left", fontsize=8, pad=3)
             axis_title.set_wrap(True)
             return
@@ -5627,7 +5846,10 @@ class MainWindow(QMainWindow):
             axis.set_ylim(
                 transformed.frequencies_hz[0], transformed.frequencies_hz[-1]
             )
-            axis.set_xlim(start / rate, stop / rate)
+            axis.set_xlim(
+                (start + source.sample_origin) / rate,
+                (stop + source.sample_origin) / rate,
+            )
             return
         x_values = (
             transformed.sample_indices / rate
@@ -5643,7 +5865,10 @@ class MainWindow(QMainWindow):
             pad=3,
         )
         axis_title.set_wrap(True)
-        axis.set_xlim(start / rate if rate else start, stop / rate if rate else stop)
+        axis.set_xlim(
+            (start + source.sample_origin) / rate if rate else start + source.sample_origin,
+            (stop + source.sample_origin) / rate if rate else stop + source.sample_origin,
+        )
 
     def _subplot_transform(
         self, subplot: SignalSubplot, source: SignalSource
@@ -5689,7 +5914,7 @@ class MainWindow(QMainWindow):
             )
             representation = subplot.representation
             config = subplot.config
-            transform_sample_start = subplot.window.start
+            transform_sample_start = subplot.window.start + source.sample_origin
 
             def task():
                 try:
@@ -5753,8 +5978,14 @@ class MainWindow(QMainWindow):
         )
         left, right = sorted(float(value) for value in axis.get_xlim())
         scale = sampling_rate if sampling_rate is not None else 1.0
-        start = max(0, min(source.sample_count - 1, math.floor(left * scale)))
-        stop = max(start + 1, min(source.sample_count, math.ceil(right * scale)))
+        start = max(
+            0,
+            min(source.sample_count - 1, math.floor(left * scale) - source.sample_origin),
+        )
+        stop = max(
+            start + 1,
+            min(source.sample_count, math.ceil(right * scale) - source.sample_origin),
+        )
         return SampleWindow(start, stop)
 
     def _sync_mua_from_navigation(self) -> None:
@@ -5806,33 +6037,43 @@ class MainWindow(QMainWindow):
         if subplot_id is not None:
             try:
                 source = self.signal_sources.get(source_id)
+                source_rate = self._confirmed_sampling_rate(source_id)
+                local_coordinate = (
+                    float(event.xdata) - source.sample_origin / source_rate
+                    if source_rate is not None
+                    else float(event.xdata) - source.sample_origin
+                )
                 readout = read_original_sample(
                     source.prepared.exploration,
                     channel_index=source_channel,
-                    axis_coordinate=float(event.xdata),
+                    axis_coordinate=local_coordinate,
                 )
             except (SignalSourceError, TypeError, ValueError, IndexError):
                 self._hide_cursor_readout()
                 return
             line = self._cursor_lines.get(event.inaxes)
+            original_sample = readout.sample_index + source.sample_origin
+            absolute_relative_time = (
+                original_sample / source_rate if source_rate is not None else None
+            )
             if line is not None:
                 x_position = (
-                    readout.time_seconds
-                    if readout.time_seconds is not None else readout.sample_index
+                    absolute_relative_time
+                    if absolute_relative_time is not None else original_sample
                 )
                 line.set_xdata([x_position, x_position])
                 line.set_visible(True)
             message = (
                 f"{source.label} | Channel {readout.channel_index} | "
-                f"sample {readout.sample_index} | value {readout.value:g}"
+                f"source sample {original_sample} | value {readout.value:g}"
             )
             units = source.prepared.exploration.summary.metadata["units"]
             if units.value is not None and units.status is not MetadataStatus.UNKNOWN:
                 message += f" {units.value}"
-            if readout.time_seconds is not None:
-                message += f" | t={readout.time_seconds:.9g} s"
+            if absolute_relative_time is not None:
+                message += f" | t={absolute_relative_time:.9g} s"
             self.statusBar().showMessage(message)
-            self._position_linked_cursor(source_id, readout.sample_index, readout.time_seconds)
+            self._position_linked_cursor(source_id, original_sample, absolute_relative_time)
             self.canvas.draw_idle()
             return
         if channel_index is None or self.active_dataset is None:
@@ -5993,8 +6234,8 @@ class MainWindow(QMainWindow):
                     else None
                 )
                 x_values = (
-                    rendered.sample_indices / rate
-                    if rate is not None else rendered.sample_indices
+                    (rendered.sample_indices + source.sample_origin) / rate
+                    if rate is not None else rendered.sample_indices + source.sample_origin
                 )
                 if axis.lines:
                     axis.lines[0].set_data(x_values, rendered.values)
@@ -6127,8 +6368,8 @@ class MainWindow(QMainWindow):
                 else None
             )
             x_values = (
-                rendered.sample_indices / source_rate
-                if source_rate is not None else rendered.sample_indices
+                (rendered.sample_indices + source.sample_origin) / source_rate
+                if source_rate is not None else rendered.sample_indices + source.sample_origin
             )
             if axis.lines:
                 axis.lines[0].set_data(x_values, rendered.values)
@@ -9510,6 +9751,7 @@ class MainWindow(QMainWindow):
         self._worker_thread = thread
         self._worker = worker
         self.analysis_state_label.setText(
+            "Filtering selected signal…" if approvals[0].prepared.operation_id == SIGNAL_FILTER_ID else
             "Calculating MUA…" if approvals[0].prepared.operation_id == CALC_MUA_ID else
             "Averaging MUAtraces…" if approvals[0].prepared.operation_id == AVERAGE_MUA_OPERATION.operation_id else
             "Detecting spikes…" if manual_action and approvals[0].prepared.operation_id in
@@ -9669,6 +9911,24 @@ class MainWindow(QMainWindow):
             else:
                 message = record.error.message if record.error is not None else "unknown averaging error"
                 self.mua_display_label.setText(f"MUAtrace averaging failed: {message}")
+        elif record.operation_id == SIGNAL_FILTER_ID:
+            if record.status is ExecutionStatus.SUCCEEDED and is_current_dataset:
+                try:
+                    self._register_filtered_signal(record)
+                    self.analysis_state_label.setText(
+                        "Filtering completed — derived signal added to the Signals view."
+                    )
+                except (OSError, TypeError, ValueError, SignalSourceError) as exc:
+                    self.analysis_state_label.setText(
+                        f"Filter artifact saved; derived view could not be registered: {exc}"
+                    )
+            elif record.status is ExecutionStatus.SUCCEEDED:
+                self.analysis_state_label.setText(
+                    "Filtering completed; source changed during execution. Artifact retained in project history."
+                )
+            else:
+                message = record.error.message if record.error is not None else "unknown filter error"
+                self.analysis_state_label.setText(f"Filtering failed — {message}")
         self.operation_review.append(
             f"\nExecution {record.execution_id} ({record.operation_id}) {record.status.value} at {record.finished_at_utc.isoformat()} UTC."
         )
@@ -9680,6 +9940,10 @@ class MainWindow(QMainWindow):
             self.analysis_state_label.setText(
                 f"{name} completed" if record.status is ExecutionStatus.SUCCEEDED else
                 f"{name} failed — {record.error.message if record.error else 'unknown error'}"
+            )
+        elif record.operation_id == SIGNAL_FILTER_ID and record.status is ExecutionStatus.FAILED:
+            self.analysis_state_label.setText(
+                f"Filtering failed — {record.error.message if record.error else 'unknown error'}"
             )
         try:
             self.store.append_execution_record(record)

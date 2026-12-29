@@ -14,6 +14,7 @@ from .._filesystem import windows_long_path
 from ..analysis.operations import ExecutionRecord
 from ..artifacts import ISIArtifactStore, WaveformArtifactStore
 from ..domain import DatasetProfile
+from ..filter_artifacts import FilterArtifactStore
 from ..mua_artifacts import MUAArtifactStore
 
 
@@ -94,6 +95,10 @@ class ProjectStore:
         )
         self.mua_artifacts = MUAArtifactStore(
             self._filesystem_root / "artifacts" / "mua", create_root=create
+        )
+        self.filter_artifacts = FilterArtifactStore(
+            self._filesystem_root / "artifacts" / "filtered-signals",
+            create_root=create,
         )
         self.manifest: ProjectManifest | None = None
         self.legacy_project = False
@@ -467,6 +472,7 @@ class ProjectStore:
             ("waveforms", self.artifacts),
             ("isi", self.isi_artifacts),
             ("mua", self.mua_artifacts),
+            ("filtered-signals", self.filter_artifacts),
         ):
             if not store.root.is_dir():
                 continue

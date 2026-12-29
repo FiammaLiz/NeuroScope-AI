@@ -4,6 +4,7 @@ This file records user-visible repository changes without inventing release date
 
 ## Unreleased
 
+- Added a registered, approval-bound continuous-signal filtering operation with explicit SciPy SOS filter settings, bounded source selection, project-owned derived-signal artifacts, and a contextual configuration dialog.
 - Consolidated scientific navigation into the workspace tabs, placed detection controls in the Signals view, and retained compatible tool discovery through the Analysis Library.
 - Improved dense multimodal plot title spacing and wrapping, and made clipped dataset/source labels easier to inspect through middle elision and full metadata tooltips.
 - Added a searchable, expandable Scientific Analysis Library with Available, Next milestone, and Planned states. Available operation details come from registered operation contracts and the modality capability catalog; planned items are informational and cannot execute.

@@ -362,8 +362,12 @@ class DatasetExploration:
             )
 
     def close(self) -> None:
-        """Close a lazy source; in-memory NumPy datasets need no cleanup."""
-        if not isinstance(self._array, np.ndarray):
+        """Close lazy sources and explicitly release a NumPy memory map."""
+        if isinstance(self._array, np.memmap):
+            mmap = getattr(self._array, "_mmap", None)
+            if mmap is not None and not mmap.closed:
+                mmap.close()
+        elif not isinstance(self._array, np.ndarray):
             self._array.close()
 
     def _build_summary(
