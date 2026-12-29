@@ -341,7 +341,14 @@ def test_detection_preview_is_visible_window_only_and_separate_from_confirmed_re
     assert window._threshold_artists
     _axis, line = next(iter(window._threshold_artists.items()))
     assert line.get_visible()
+    assert line.get_color() == "#e53935"
+    assert line.get_linestyle() == "-"
+    assert line.get_linewidth() >= 1.8
     assert float(line.get_ydata()[0]) == pytest.approx(float(preview["threshold"]))
+    threshold_label = window._threshold_labels[_axis]
+    assert threshold_label.get_visible()
+    assert "MAD-derived cutoff" in threshold_label.get_text()
+    assert "unconfirmed" in threshold_label.get_text()
 
     # Dragging the horizontal line maps an absolute plotted threshold back to
     # the negative detector's native dimensionless MAD multiplier.
@@ -370,6 +377,9 @@ def test_signed_threshold_line_tracks_absolute_parameter_without_running_analysi
     assert window._execution_records == []
     assert window._current_record is None
     assert float(next(iter(window._threshold_artists.values())).get_ydata()[0]) == pytest.approx(-0.5)
+    threshold_axis, threshold_line = next(iter(window._threshold_artists.items()))
+    assert threshold_line.get_color() == "#e53935"
+    assert "negative-going cutoff" in window._threshold_labels[threshold_axis].get_text()
 
 
 def test_confirmed_detections_are_append_only_and_downstream_defaults_to_latest(

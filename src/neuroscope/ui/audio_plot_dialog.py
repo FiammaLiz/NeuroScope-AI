@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -48,6 +51,10 @@ class AudioPlotDialog(QDialog):
         self.candidates = candidates
         self.setWindowTitle("Add acoustic representations")
         self.setMinimumWidth(440)
+        screen = QApplication.primaryScreen()
+        available_height = screen.availableGeometry().height() if screen is not None else 800
+        self.setMaximumHeight(max(360, int(available_height * 0.9)))
+        self.resize(560, min(720, max(360, int(available_height * 0.82))))
         summary = source.prepared.exploration.summary
         rate = summary.metadata["sampling_rate_hz"]
         self.sampling_rate_hz = (
@@ -62,8 +69,13 @@ class AudioPlotDialog(QDialog):
             else f"{rate.value!r} ({rate.status.value}); seconds and Hz are unavailable"
         )
         layout.addWidget(QLabel(f"Source: {source.label}\nSampling rate: {rate_label}"))
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll_content = QWidget(scroll)
+        content_layout = QVBoxLayout(scroll_content)
         form = QFormLayout()
-        layout.addLayout(form)
+        content_layout.addLayout(form)
         self.channel_box = QSpinBox()
         self.channel_box.setRange(0, max(0, source.channel_count - 1))
         form.addRow(self._help_label("Audio channel", "Select the channel explicitly. Channel indices use the configured source orientation."), self.channel_box)
@@ -102,7 +114,7 @@ class AudioPlotDialog(QDialog):
         reps.addWidget(self.oscillogram_check)
         reps.addWidget(self.spectrogram_check)
         reps.addWidget(self.envelope_check)
-        layout.addWidget(representations)
+        content_layout.addWidget(representations)
 
         spectral = QGroupBox("Spectrogram")
         spectral_form = QFormLayout(spectral)
@@ -147,7 +159,7 @@ class AudioPlotDialog(QDialog):
             ("Scale", self.scale, "Log magnitude is 20 log10 and log power is 10 log10, both relative to a unit value."),
         ):
             spectral_form.addRow(self._help_label(label, explanation), widget)
-        layout.addWidget(spectral)
+        content_layout.addWidget(spectral)
 
         envelope = QGroupBox("Amplitude envelope")
         envelope_form = QFormLayout(envelope)
@@ -156,7 +168,10 @@ class AudioPlotDialog(QDialog):
         self.envelope_method.addItem("Hilbert magnitude", "hilbert")
         self.imported_envelope_box = QComboBox()
         self.imported_envelopes = tuple(
-            item for item in candidates if item.profile.metadata.signal_kind == "acoustic_envelope"
+            item
+            for item in candidates
+            if item.profile.metadata.signal_kind == "acoustic_envelope"
+            and "signal_kind" in item.profile.confirmed_fields
         )
         self.imported_envelope_box.addItem("No imported envelope", None)
         for item in self.imported_envelopes:
@@ -187,7 +202,10 @@ class AudioPlotDialog(QDialog):
         ):
             envelope_form.addRow(self._help_label(label, explanation), widget)
         self.imported_envelope_box.setEnabled(bool(self.imported_envelopes))
-        layout.addWidget(envelope)
+        content_layout.addWidget(envelope)
+        content_layout.addStretch(1)
+        scroll.setWidget(scroll_content)
+        layout.addWidget(scroll, 1)
 
         self.envelope_method.currentIndexChanged.connect(self._update_envelope_controls)
         self.envelope_check.toggled.connect(self._update_envelope_controls)

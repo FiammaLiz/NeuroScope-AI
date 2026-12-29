@@ -1,14 +1,17 @@
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QScrollArea
 from scipy.io import savemat
 
 from neuroscope.analysis.contracts import SampleInterval
@@ -19,6 +22,8 @@ from neuroscope.mat_setup import (
     apply_variable_setup,
     discover_mat_variables,
 )
+from neuroscope.signal_sources import SignalSubplot
+from neuroscope.ui import main_window as main_window_module
 from neuroscope.ui.audio_plot_dialog import AudioPlotChoice, AudioPlotDialog
 from neuroscope.ui.context_help import ContextHelpButton
 from neuroscope.ui.main_window import MainWindow
@@ -287,7 +292,153 @@ def test_audio_plot_dialog_exposes_independent_representations_and_explicit_orde
     choices = dialog.choices()
     assert [item.representation for item in choices] == ["oscillogram", "spectrogram", "envelope"]
     assert all(item.position == "top" for item in choices)
+    assert dialog.maximumHeight() <= int(app.primaryScreen().availableGeometry().height() * 0.9)
+    assert dialog.findChild(QScrollArea) is not None
     assert window.active_dataset is source
+    window.close()
+
+
+def test_compact_analysis_launchers_require_a_confirmed_compatible_target(app, tmp_path):
+    window = MainWindow()
+    assert not window.mua_parameters_group.isChecked()
+    assert set(window.analysis_launcher_buttons) == {
+        "detections", "waveforms", "isi", "mua", "spectrogram", "envelope"
+    }
+    assert not hasattr(window, "sidebar_tabs")
+    for name in ("detections", "waveforms", "isi", "mua"):
+        assert not window.analysis_launcher_buttons[name].isEnabled()
+
+    path = tmp_path / "launcher_neural.mat"
+    savemat(path, {"neural": np.arange(1_000, dtype=np.float64)})
+    setup = _variable_setups(
+        path, (("neural", "raw_voltage", 1_000, None, "uV"),)
+    )[0]
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(_configured_dataset(path, setup))
+    assert not window.analysis_launcher_buttons["waveforms"].isEnabled()
+    assert not window.analysis_launcher_buttons["isi"].isEnabled()
+    assert window.analysis_launcher_buttons["mua"].isEnabled()
+    window._open_analysis_launcher("mua")
+    assert window.workspace_tabs.tabText(window.workspace_tabs.currentIndex()) == "MUAtrace"
+    assert window.mua_parameters_group.isChecked()
+    window._open_analysis_launcher("detections")
+    assert window.workspace_tabs.tabText(window.workspace_tabs.currentIndex()) == "Signal & detections"
+    assert not window.detector_settings_dialog.isModal()
+    assert window.detector_settings_dialog.findChild(QScrollArea) is not None
+    assert "Active analysis source: neural" in window.detection_target_label.text()
+    robot = window.assistant_floating_button
+    assert robot.accessibleName() == "Open Research Assistant"
+    assert "scientific research assistant" in robot.accessibleDescription().lower()
+    window.close()
+
+
+def test_capability_controls_distinguish_active_analysis_and_selected_display_sources(
+    app, tmp_path
+):
+    path = tmp_path / "capability_targets.mat"
+    savemat(
+        path,
+        {
+            "neural": np.arange(1_000, dtype=np.float64),
+            "audio": np.sin(np.arange(2_000, dtype=np.float64)),
+            "lfp": np.arange(1_000, dtype=np.float64),
+        },
+    )
+    setups = _variable_setups(
+        path,
+        (
+            ("neural", "raw_voltage", 1_000, None, "uV"),
+            ("audio", "audio", 2_000, None, "arbitrary"),
+            ("lfp", "lfp", 1_000, None, "uV"),
+        ),
+    )
+    by_name = {item.variable.name: item for item in setups}
+    window = MainWindow()
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(_configured_dataset(path, by_name["neural"]))
+    window._mat_setup_path = path
+    stat = path.stat()
+    window._mat_setup_signature = (stat.st_size, stat.st_mtime_ns)
+    window._mat_setups = setups
+    window._refresh_dataset_explorer()
+
+    # The analysis target remains neural while the explorer selection controls
+    # which display representations can be added.
+    assert window.analysis_launcher_buttons["detections"].isEnabled()
+    assert not window.analysis_launcher_buttons["spectrogram"].isEnabled()
+    window.dataset_explorer.setCurrentItem(_variable_item(window, "audio"))
+    assert window.analysis_launcher_buttons["detections"].isEnabled()
+    assert window.analysis_launcher_buttons["spectrogram"].isEnabled()
+    assert window.analysis_launcher_buttons["envelope"].isEnabled()
+    assert window.add_signal_plot_button.isEnabled()
+
+    window.dataset_explorer.setCurrentItem(_variable_item(window, "lfp"))
+    assert window.analysis_launcher_buttons["detections"].isEnabled()
+    assert not window.analysis_launcher_buttons["spectrogram"].isEnabled()
+    assert window.signal_capability_label.text().startswith(
+        "Selected display source: lfp (confirmed)"
+    )
+    assert "Active analysis target:" in window.signal_capability_label.text()
+    window.close()
+
+
+def test_inferred_modality_does_not_enable_scientific_analysis_launchers(app, tmp_path):
+    path = tmp_path / "inferred_neural.mat"
+    savemat(path, {"neural": np.arange(1_000, dtype=np.float64)})
+    setup = _variable_setups(
+        path,
+        (("neural", "raw_voltage", 1_000, None, "uV"),),
+    )[0]
+    inferred_setup = replace(setup, confirmed=False)
+    window = MainWindow()
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(_configured_dataset(path, inferred_setup))
+    assert not window.analysis_launcher_buttons["detections"].isEnabled()
+    assert not window.analysis_launcher_buttons["mua"].isEnabled()
+    assert "inferred" in window.signal_capability_label.text()
+    window.close()
+
+
+def test_spectrogram_and_envelope_launchers_open_targeted_audio_configuration(
+    app, tmp_path, monkeypatch
+):
+    path = tmp_path / "launcher_audio.mat"
+    savemat(path, {"audio": np.sin(np.arange(800) / 20)})
+    setup = _variable_setups(path, (("audio", "audio", 1_000, None, "arbitrary"),))[0]
+    prepared = _configured_dataset(path, setup)
+    window = MainWindow()
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(prepared)
+    opened = []
+
+    class Check:
+        def __init__(self):
+            self.value = False
+
+        def setChecked(self, value):
+            self.value = bool(value)
+
+    class Dialog:
+        def __init__(self, source, _candidates, _parent):
+            self.source = source
+            self.oscillogram_check = Check()
+            self.spectrogram_check = Check()
+            self.envelope_check = Check()
+            opened.append(self)
+
+        def exec(self):
+            return QDialog.Rejected
+
+    monkeypatch.setattr(main_window_module, "AudioPlotDialog", Dialog)
+    window._open_analysis_launcher("spectrogram")
+    assert opened[-1].source.source_id == window.active_registration.dataset.dataset_id
+    assert not opened[-1].oscillogram_check.value
+    assert opened[-1].spectrogram_check.value
+    assert not opened[-1].envelope_check.value
+    window._open_analysis_launcher("envelope")
+    assert not opened[-1].oscillogram_check.value
+    assert not opened[-1].spectrogram_check.value
+    assert opened[-1].envelope_check.value
     window.close()
 
 
@@ -299,6 +450,294 @@ def test_scientific_parameter_help_icons_are_accessible(app):
     assert "Help: Pre-spike" in names
     assert "Help: Bin width" in names
     assert "Help: Signed threshold multiplier (stdmin)" in names
+    window.close()
+
+
+def test_relative_time_link_propagates_navigation_from_neural_and_spectrogram(app, tmp_path):
+    path = tmp_path / "relative_time_link.mat"
+    savemat(
+        path,
+        {
+            "neural": np.arange(1_000, dtype=np.float64),
+            "audio": np.sin(np.arange(600) * 2 * np.pi / 20),
+            "amplitude_envelope": np.linspace(0, 1, 100),
+        },
+    )
+    setups = _variable_setups(
+        path,
+        (
+            ("neural", "raw_voltage", 1_000, None, "uV"),
+            ("audio", "audio", 2_000, None, "arbitrary"),
+            ("amplitude_envelope", "acoustic_envelope", 250, None, "arbitrary"),
+        ),
+    )
+    neural = _configured_dataset(path, setups[0])
+    audio = _configured_dataset(path, setups[1])
+    envelope = _configured_dataset(path, setups[2])
+    window = MainWindow()
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(neural)
+    audio_source = window.signal_sources.register(audio)
+    envelope_source = window.signal_sources.register(envelope)
+    spectrogram = SignalSubplot.for_source(
+        audio_source,
+        representation="spectrogram",
+        position="top",
+        config=SpectrogramConfig(
+            window_unit="samples",
+            window_size=40,
+            overlap_percent=50,
+            maximum_frequency_hz=1_000,
+        ),
+    )
+    window.signal_subplots.append(spectrogram)
+    window.sync_x_axes_check.setChecked(True)
+    window._redraw_navigation_view()
+
+    def current_axis(source_id):
+        return next(
+            axis for axis, source in window._plot_source_by_axis.items()
+            if source[0] == source_id
+        )
+
+    neural_axis = current_axis(neural.profile.dataset_id)
+    spectrogram_axis = current_axis(audio_source.source_id)
+    assert not neural_axis.get_shared_x_axes().joined(neural_axis, spectrogram_axis)
+    window.relative_time_link_check.setChecked(True)
+    app.processEvents()
+    neural_axis = current_axis(neural.profile.dataset_id)
+    spectrogram_axis = current_axis(audio_source.source_id)
+    assert neural_axis.get_shared_x_axes().joined(neural_axis, spectrogram_axis)
+
+    envelope_plot = SignalSubplot.for_source(
+        envelope_source,
+        representation="imported_envelope",
+        position="bottom",
+        associated_source_id=audio_source.source_id,
+    )
+    window.signal_subplots.append(envelope_plot)
+    window._redraw_navigation_view()
+    neural_axis = current_axis(neural.profile.dataset_id)
+    spectrogram_axis = current_axis(audio_source.source_id)
+    envelope_axis = current_axis(envelope_source.source_id)
+    assert neural_axis.get_shared_x_axes().joined(neural_axis, envelope_axis)
+
+    neural_axis.set_xlim(0.05, 0.2)
+    app.processEvents()
+    neural_axis = current_axis(neural.profile.dataset_id)
+    spectrogram_axis = current_axis(audio_source.source_id)
+    envelope_axis = current_axis(envelope_source.source_id)
+    assert np.allclose(spectrogram_axis.get_xlim(), (0.05, 0.2))
+    assert np.allclose(envelope_axis.get_xlim(), (0.05, 0.2))
+    assert window.navigation_state.visible_window.start == 50
+    assert window.navigation_state.visible_window.stop == 200
+    window._on_cursor_motion(SimpleNamespace(inaxes=spectrogram_axis, xdata=0.12))
+    assert all(line.get_visible() for line in window._cursor_lines.values())
+    assert all(float(line.get_xdata()[0]) == pytest.approx(0.12) for line in window._cursor_lines.values())
+
+    spectrogram_axis.set_xlim(0.1, 0.15)
+    QTest.qWait(200)
+    app.processEvents()
+    neural_axis = current_axis(neural.profile.dataset_id)
+    spectrogram_axis = current_axis(audio_source.source_id)
+    envelope_axis = current_axis(envelope_source.source_id)
+    assert np.allclose(neural_axis.get_xlim(), (0.1, 0.15))
+    assert np.allclose(envelope_axis.get_xlim(), (0.1, 0.15))
+    assert window.navigation_state.visible_window.start == 100
+    assert window.navigation_state.visible_window.stop == 150
+    assert "not acquisition alignment" in window.relative_time_link_status.text()
+    assert audio_source.sample_count / 2_000 < neural.exploration.summary.sample_count / 1_000
+    envelope_times = envelope_axis.lines[0].get_xdata()
+    assert max(envelope_times) < envelope_source.sample_count / 250
+    window.close()
+
+
+def test_relative_time_link_excludes_unconfirmed_rate_and_keeps_y_independent(app, tmp_path):
+    path = tmp_path / "relative_time_unknown.mat"
+    savemat(path, {"neural": np.arange(1_000), "audio": np.arange(400)})
+    setups = _variable_setups(
+        path,
+        (
+            ("neural", "raw_voltage", 1_000, None, "uV"),
+            ("audio", "audio", None, None, "arbitrary"),
+        ),
+    )
+    neural = _configured_dataset(path, setups[0])
+    audio = _configured_dataset(path, setups[1])
+    window = MainWindow()
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(neural)
+    audio_source = window.signal_sources.register(audio)
+    plot = SignalSubplot.for_source(audio_source, representation="oscillogram", position="top")
+    window.signal_subplots.append(plot)
+    window.sync_x_axes_check.setChecked(True)
+    window.relative_time_link_check.setChecked(True)
+    window._redraw_navigation_view()
+    neural_axis = next(
+        axis for axis, source in window._plot_source_by_axis.items()
+        if source[0] == neural.profile.dataset_id
+    )
+    audio_axis = next(
+        axis for axis, source in window._plot_source_by_axis.items()
+        if source[0] == audio_source.source_id
+    )
+    assert not neural_axis.get_shared_x_axes().joined(neural_axis, audio_axis)
+    assert not neural_axis.get_shared_y_axes().joined(neural_axis, audio_axis)
+    assert "Relative-time navigation is active" in window.relative_time_link_status.text()
+    window.close()
+
+
+def test_official_demo_wheel_navigation_links_all_rendered_modalities(
+    app, monkeypatch
+):
+    """Exercise linked rendered axes through the configured-variable GUI flow."""
+    path = (
+        Path(__file__).parents[1]
+        / "examples/synthetic_neural_recording/demo_recording.mat"
+    )
+    setups = _variable_setups(
+        path,
+        (
+            ("channel_neural_data", "raw_voltage", 30_000, 0, "uV"),
+            ("filtered_audio_data", "audio", 30_000, None, "arbitrary"),
+        ),
+    )
+    setup_by_name = {item.variable.name: item for item in setups}
+    window = MainWindow()
+    window._ensure_quick_session = lambda: None
+    window._commit_dataset(
+        _configured_dataset(path, setup_by_name["channel_neural_data"])
+    )
+    window._mat_setup_path = path
+    stat = path.stat()
+    window._mat_setup_signature = (stat.st_size, stat.st_mtime_ns)
+    window._mat_setups = setups
+    window._refresh_dataset_explorer()
+    window.show()
+    app.processEvents()
+
+    # Accept the real configuration dialog with its default oscilloscope,
+    # spectrogram, and RMS-envelope selections; the MainWindow button dispatch,
+    # source registration, choices, and rendered axes are all exercised.
+    monkeypatch.setattr(
+        AudioPlotDialog, "exec", lambda _dialog: QDialog.Accepted
+    )
+    audio_item = _variable_item(window, "filtered_audio_data")
+    window.dataset_explorer.setCurrentItem(audio_item)
+    QTest.mouseClick(window.add_signal_plot_button, Qt.LeftButton)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if not any(
+            worker._view_name.startswith("subplot-transform:")
+            and thread.isRunning()
+            for thread, worker in window._view_workers
+        ):
+            app.processEvents()
+            break
+        time.sleep(0.005)
+
+    def rendered_axes():
+        axes = {"neural": None}
+        for axis, source in window._plot_source_by_axis.items():
+            if source[2] is not None:
+                axes[source[2]] = axis
+            elif (
+                window.active_registration is not None
+                and source[0] == window.active_registration.dataset.dataset_id
+            ):
+                axes["neural"] = axis
+        return axes
+
+    def axis_for_representation(representation):
+        plot = next(
+            item for item in window.signal_subplots
+            if item.representation == representation
+        )
+        return rendered_axes()[plot.plot_id]
+
+    assert {plot.representation for plot in window.signal_subplots} == {
+        "oscillogram", "spectrogram", "envelope"
+    }
+    window.sync_x_axes_check.setChecked(True)
+    window.relative_time_link_check.setChecked(True)
+    app.processEvents()
+
+    def wheel_over(axis):
+        left, right = axis.get_xlim()
+        bottom, top = axis.get_ylim()
+        display_x, display_y = axis.transData.transform(
+            ((left + right) / 2, (bottom + top) / 2)
+        )
+        position = QPointF(float(display_x), float(window.canvas.height() - display_y))
+        event = QWheelEvent(
+            position,
+            QPointF(window.canvas.mapToGlobal(position.toPoint())),
+            QPoint(),
+            QPoint(0, 120),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(window.canvas, event)
+        QTest.qWait(250)
+        app.processEvents()
+        limits = [axis.get_xlim() for axis in window.figure.axes]
+        assert all(np.allclose(limits[0], value) for value in limits[1:])
+
+    # Axes are looked up again after each redraw because transformed views can
+    # be rebuilt when their bounded source interval changes.
+    # Simulate the Qt backend losing Matplotlib's shared-axis membership for a
+    # transformed axis. Application-level synchronization must still propagate
+    # the physical-time viewport and survive the transform-triggered redraw.
+    spectrogram_axis = axis_for_representation("spectrogram")
+    spectrogram_axis._shared_axes["x"].remove(spectrogram_axis)
+    wheel_over(spectrogram_axis)
+    for representation in ("oscillogram", "envelope"):
+        wheel_over(axis_for_representation(representation))
+    wheel_over(rendered_axes()["neural"])
+
+    before_add = tuple(window.figure.axes[0].get_xlim())
+    window.dataset_explorer.setCurrentItem(
+        _variable_item(window, "filtered_audio_data")
+    )
+    QTest.mouseClick(window.add_signal_plot_button, Qt.LeftButton)
+    assert len(window.signal_subplots) == 6
+    assert all(
+        np.allclose(axis.get_xlim(), before_add)
+        for axis in window.figure.axes
+    )
+
+    window.navigation_toolbar.home()
+    app.processEvents()
+    home_limits = [axis.get_xlim() for axis in window.figure.axes]
+    assert all(np.allclose(home_limits[0], value) for value in home_limits[1:])
+
+    window.sync_x_axes_check.setChecked(False)
+    app.processEvents()
+    axes = rendered_axes()
+    neural_axis = axes["neural"]
+    other_axis = axes[next(key for key in axes if key != "neural")]
+    neural_before = tuple(neural_axis.get_xlim())
+    other_before = tuple(other_axis.get_xlim())
+    left, right = other_axis.get_xlim()
+    event = SimpleNamespace(
+        inaxes=other_axis,
+        xdata=(left + right) / 2,
+        ydata=0.0,
+        step=1.0,
+        key=None,
+        guiEvent=SimpleNamespace(
+            angleDelta=lambda: SimpleNamespace(y=lambda: 120),
+            pixelDelta=lambda: SimpleNamespace(y=lambda: 0),
+            modifiers=lambda: Qt.NoModifier,
+            accept=lambda: None,
+        ),
+    )
+    window._on_plot_scroll(event)
+    assert tuple(neural_axis.get_xlim()) == pytest.approx(neural_before)
+    assert tuple(other_axis.get_xlim()) != pytest.approx(other_before)
     window.close()
 
 

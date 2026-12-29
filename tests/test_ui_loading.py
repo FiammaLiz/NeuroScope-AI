@@ -161,7 +161,6 @@ def test_display_channels_remain_independent_from_analysis_target_and_tab_switch
     assert window.channel_box.currentData() == 2
     window.waveform_channel_box.setCurrentIndex(window.waveform_channel_box.findData(1))
     window.workspace_tabs.setCurrentIndex(1)
-    assert window.sidebar_tabs.currentIndex() == 1
     assert window.waveform_channel_box.currentData() == 1
     assert window.channel_box.currentData() == 2
 
@@ -631,7 +630,6 @@ def test_collapsible_panels_resize_and_context_controls_preserve_state(window, a
     assert not window._sidebar_collapsed
     for index in range(window.workspace_tabs.count()):
         window.workspace_tabs.setCurrentIndex(index)
-        assert window.sidebar_tabs.currentIndex() == index
 
 
 def test_dataset_properties_are_on_demand_and_keep_complete_metadata(
