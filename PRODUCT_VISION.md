@@ -22,17 +22,17 @@ The product serves experimental researchers, students, academic laboratories, co
 
 Separate adapters, dataset profiles, preprocessing, composable operations, a validated registry, pipeline orchestration, results/visualization, provenance, assistant services, and the PySide6 UI. Every operation declares inputs/required metadata, parameters/validation, outputs/output metadata, warnings/limitations, provenance, and dependencies on prior operations. Pipelines are reusable across interfaces; algorithms are not reimplemented for each UI. Support parameter adjustment, fast feedback where feasible, configuration comparison, intermediate inspection and assistant discussion. For large recordings, consider segmented views and lazy loading; profile before optimizing, and reuse unaffected intermediates when valid.
 
-## Implementation snapshot (November 2026)
+## Current implementation snapshot
 
-The repository contains a PySide6 desktop application, scientific operation contracts and approval runner, project persistence and reusable pipelines, two separate spike detectors, waveform extraction, ISI analysis, MATLAB-derived `calcMUA`, compatible MUAtrace averaging, synthetic data/evaluation, assistant providers/tools, literature libraries, and Knowledge Packs. The source tree and automated tests cover these capabilities, but tests do not establish biological validity or independent scientific correctness.
+The repository contains a PySide6 desktop application, scientific operation contracts and approval runner, project persistence and reusable pipelines, two separate spike detectors, waveform extraction, ISI analysis, MATLAB-derived `calcMUA`, compatible MUAtrace averaging, synthetic data/evaluation, assistant providers/tools, literature libraries, and Knowledge Packs. The GUI also supports simultaneous independent sources, audio representations, source-specific display settings, relative-time viewport linking, configurable appearance, and a registry-backed Analysis Library. The source tree and automated tests cover these software behaviors, but tests do not establish biological validity or independent scientific correctness.
 
 | Status | Current evidence and boundary |
 |---|---|
-| Implemented and test-covered | Numeric ingestion and exploration; approval-bound scientific operations; synthetic generator/evaluation; the analyses listed above; project history/artifacts/pipelines; assistant tool and proposal boundaries; local literature libraries and Knowledge Packs. |
-| Implemented, not independently validated | MATLAB v7.3 lazy loading has synthetic HDF5 fixture coverage, but no genuine MATLAB-generated recording was validated. `calcMUA` has no MATLAB numerical-parity result. Provider adapters have deterministic mocked coverage; this is not evidence of live-model reliability. |
-| Planned | PSTH; multimodal synchronization and analysis; advanced population methods; OCR, embedding/vector retrieval and broader literature synthesis; generated analysis modules. |
+| Implemented and test-covered | Numeric ingestion and exploration; typed operations and approval runner; synthetic generator/evaluation; spike detection, waveforms, ISI and calcMUA; project history/artifacts/pipelines; simultaneous independent plots and audio display transforms; assistant tool/proposal boundaries; local literature libraries, Knowledge Packs, and Analysis Library. |
+| Implemented, with validation limits | Relative-time plot navigation links confirmed-rate sources relative to each source sample zero, but does not verify acquisition synchronization. MATLAB v7.3 uses synthetic HDF5 fixture coverage, not genuine MATLAB-file validation. `calcMUA` has no MATLAB numerical-parity result. Provider adapters have deterministic mocked coverage, not evidence of live-model reliability. |
+| Planned or incomplete | PSTH; general filtering and acoustic/behavioral feature analysis; shared-acquisition synchronization; external sorted-unit interoperability; advanced population methods; OCR, embedding/vector retrieval and broader literature synthesis; generated analysis modules. |
 
-The MVP paragraph below records the intended product target, not a claim that every item is currently available. In particular, PSTH remains planned. Check `SCIENTIFIC_SCOPE.md` and `ROADMAP.md` for the same status distinctions and validation limits.
+The MVP paragraph below records the intended product target, not a claim that every item is currently available. In particular, PSTH remains planned. Consult `ROADMAP.md` and `SCIENTIFIC_SCOPE.md` for current status distinctions and validation limits.
 
 ### Intended MVP target
 

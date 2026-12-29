@@ -93,6 +93,11 @@ _OPERATION_COMPATIBILITY: dict[
     "neuroscope.mua.calc-mua": (
         ("raw_voltage",), ("continuous-signal",), ()
     ),
+    "neuroscope.mua.average-traces": (
+        ("mua",),
+        ("persistent-mua-trace-artifact",),
+        ("two or more explicitly selected compatible MUAtrace artifacts",),
+    ),
 }
 
 

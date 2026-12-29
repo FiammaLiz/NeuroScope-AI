@@ -1,101 +1,132 @@
-# NeuroScope AI
+# NeuroScope AI — An extensible, AI-assisted computational neuroscience workspace
 
-NeuroScope AI is a Python/PySide6 desktop research prototype for inspecting biological signals and running reproducible analyses. Scientific operations are provider-independent. The optional assistant can inspect allowed scientific context and prepare typed proposals; a researcher must approve analyses through the application.
+NeuroScope AI is a scientific workspace designed to explore, analyze, and interpret multimodal neurophysiological and behavioral data through reproducible computational methods, extensible analysis pipelines, and human-supervised AI assistance.
 
-> **Prototype status:** the software is tested, but those tests do not establish biological validity, clinical suitability, or model reliability. This is not a released or independently validated analysis package.
+> **Project status:** NeuroScope AI is an actively developed research software prototype. Automated tests verify software behavior for defined fixtures and contracts; they do not establish biological validity, clinical suitability, numerical equivalence to external software, or model reliability.
 
-## Implemented
+## Why this project
 
-- **Data and exploration:** numeric `.npy`, `.csv`, `.txt`, classic MATLAB `.mat`, and numeric MATLAB v7.3/HDF5 datasets. Text loader options include delimiter, header, and skipped rows. Multiple MATLAB variables require explicit selection. Numeric v7.3 datasets can stay lazy for bounded channel/window reads; classic MAT and simple loader calls materialize arrays. Special MATLAB objects such as cells and structs are unsupported. For 2D data, the researcher confirms which axis represents channels. Empty, nonnumeric, and non-finite data are rejected; lazy sources validate requested windows as they are read.
-- **Metadata and visualization:** sample indices are the base coordinate. Sampling rate, units, signal kind, and filtering information are not invented; MATLAB attributes may be inferred, while time conversion requires confirmed sampling rate. The explorer navigates channels and sample windows and uses a visualization-only min/max envelope for dense plots.
-- **Interactive exploration:** cursor readouts use original sample coordinates; optional snapping selects the nearest detected event. Spike detection includes a draggable threshold line synchronized to the selected detector's native parameter. Clicking **Detect Spikes** runs a manual analysis immediately and appends its provenance record; AI-proposed analyses still require explicit researcher approval. Waveforms update automatically from the latest compatible detection, and ISI histograms use the complete selected channel detection.
-- **Desktop usability:** the analysis sidebar and scientific workspace can be resized; the active visualization gets the remaining workspace area. Waveform, ISI, and MUAtrace controls live with their respective workspaces. Multichannel traces have compact channel labels and a vertically scrollable canvas. X-axis synchronization is optional and off by default; explicit relative-time linking synchronizes rendered sources only when each sampling rate is confirmed. Each source's sample zero is used as a navigation reference, not as an acquisition origin. The non-modal research assistant opens from a floating workspace button and can be closed or minimized without clearing its conversation.
-- **Modality-aware controls:** a central capability catalog derives launcher and display options from configured signal-kind metadata and actual registered operations. Confirmed and inferred signal kinds remain distinct; inferred kinds do not enable modality-specific scientific analyses. Display options include generic configured traces and audio oscillogram, spectrogram, and envelope views. Experimental context is not used to restrict MUAtrace.
-- **Quick sessions:** loading a dataset creates a temporary project store, so operation approvals, history, and artifacts work without first creating a persistent project. **Save session as project** copies that store to a new folder without overwriting an existing path. Closing a quick session with saved results asks whether to save or discard it. The selected source recording remains external and is not copied into the project.
-- **Scientific operations:** two intentionally distinct spike detectors (negative-going median-centered MAD and signed peak detection), waveform extraction and summaries, ISI metrics, the MATLAB-derived `calcMUA` method, and equal-channel averaging of compatible MUAtraces. Synthetic recordings and polarity-aware ground-truth evaluation are available. This application does not sort spikes into neurons.
-- **Approval, projects, and pipelines:** AI-proposed operations use prepare → review → approve → execute; direct researcher actions authorize manual analyses. Project files persist scientific execution history and artifacts. Pipeline nodes retain their explicit approval workflow.
-- **Scientific assistant:** a provider-neutral tool layer supports optional OpenAI and local Ollama chat, read-only context tools, operation discovery, and typed proposals. The model has no approval or execution tool and cannot run generated code. Missing providers do not block local scientific workflows.
-- **Literature:** consent-gated Europe PMC metadata search and Crossref DOI verification are separate from the assistant tool allowlist. Local libraries support researcher-defined core, personal, laboratory, and project scopes, selected-document visibility, deterministic lexical passage search, and exact passage provenance. Versioned Knowledge Packs can be exported reference-only by default; importing a pack leaves it inactive and its documents assistant-hidden.
+Experimental neuroscience often brings together recordings with different shapes, sampling rates, units, event conventions, and timebases. Analysis scripts may also be scattered across languages or tied to one experiment. NeuroScope AI began from practical computational and experimental neuroscience work involving extracellular neural recordings and neurobehavioral analysis. Its longer-term goal is to support varied species, preparations, recording techniques, and behavioral paradigms without making generic algorithms depend on one experimental context.
 
-The listed capabilities are implemented in the current source tree. Automated GUI tests cover synthetic multimodal rendering and relative-time navigation using the official demo, as well as session persistence and approved workflows. Manual wheel, pan, rectangle-zoom, and display-resizing checks on the researcher's Windows workstation remain necessary. Relative-time linking is navigation convenience only; no shared acquisition origin is inferred. No real biological recording has been included or validated by this GUI work. The repository's working-tree changes still need review and deliberate inclusion before they are part of a public GitHub revision.
+The project is organized around four pillars:
 
-## Scientific method and implementation provenance
+- **Multimodal scientific exploration** — inspect configured neural, LFP, MUA, audio, and other numeric sources while preserving source-specific coordinates and metadata confidence.
+- **Reproducible neurophysiological analysis** — run typed, validated operations with explicit inputs, parameters, limitations, and provenance.
+- **Extensible computational pipelines** — compose registered operations into reusable, reviewable pipeline graphs.
+- **Human-supervised AI assistance** — use an optional provider-independent assistant to inspect permitted context and prepare proposals that remain subject to researcher approval.
 
-### calcMUA
+## What works in the current repository
 
-The calcMUA approach implemented in NeuroScope AI is based on a scientific method developed by Dr. Cecilia Herbert. Fiamma Liz Leites independently implemented this method in MATLAB as `calcmua_verFi.m`, using Herbert's algorithm as a methodological reference. NeuroScope AI provides a separate Python implementation based on Leites' MATLAB implementation.
+The following functionality is present in the source tree and has automated test coverage:
 
-The calculation is also used in a collaborative preprint on autoencoder-based analysis of neural activity, coauthored by Herbert and Leites. The verified reference is: Leites, F. L., Herbert, C. T., Boari, S., Cignoli, F. I., Mindlin, G. B., & Amador, A. (2026). *Low-dimensional neural dynamics underlying rhythmic vocal behavior in songbirds*. Preprint. [https://doi.org/10.64898/2026.03.28.715006](https://doi.org/10.64898/2026.03.28.715006). This preprint is scientific context for the calculation; it is not presented as publication of Herbert's original source code or as the first introduction of the method. Per researcher-provided information, that original source code is not publicly available. This acknowledgment recognizes the method's provenance and does not imply that Dr. Herbert authored, developed, contributed code to, or endorses NeuroScope AI.
+- **Data loading and setup:** numeric NPY, CSV, TXT, classic MATLAB MAT, and numeric MATLAB v7.3/HDF5 data. The MATLAB setup wizard lists numeric variables and lets the researcher configure signal kind, channel orientation, sampling rate, units, and import selection. Numeric v7.3 sources support bounded lazy reads. MATLAB cells and structs are outside the supported numeric workflow.
+- **Metadata and exploration:** confirmed, inferred, and unknown metadata remain distinct. Sampling rates, units, signal kinds, and acquisition origins are never silently invented. Dense traces use a visualization-only min/max envelope.
+- **Multimodal visualization:** independently configured plots can show neural signals, LFP, MUA, audio oscillograms, spectrograms, calculated RMS/Hilbert envelopes, and explicitly associated imported envelopes. Relative-time navigation can link sources only when each rate is confirmed; each source's sample zero is used as its own navigation reference. This is not verified acquisition synchronization.
+- **Neural analysis:** two intentionally distinct spike detectors, detector-aligned waveform extraction and summaries, per-channel ISI analysis, the MATLAB-derived `calcMUA` operation, and equal-weight averaging of compatible MUAtrace artifacts. The application does not sort events into neurons.
+- **Projects and provenance:** quick sessions, persistent project reopening, typed execution history, scientific artifacts, and reusable operation pipelines. Manual researcher actions run through their existing operation path; assistant proposals require an explicit approval action.
+- **Analysis Library:** a discoverable catalogue derives available operations from registered contracts and modality capabilities. Planned entries are informational and cannot execute.
+- **Assistant and literature:** optional OpenAI and local Ollama adapters; allowlisted read tools and typed, non-executing operation proposals; consent-aware online metadata search; local researcher-defined literature libraries and Knowledge Packs. Raw signal arrays are not sent as assistant context.
+- **Appearance:** Dark, Dark contrast, and Light themes, configurable interface typography, and the existing floating assistant.
 
-Numerical parity between the NeuroScope Python implementation and MATLAB-generated reference outputs has not been established.
+Some interfaces still need manual review on the researcher's Windows workstation, including mouse navigation and resizing at different display scales. Synthetic fixtures do not substitute for testing genuine MATLAB v7.3 recordings or real research workflows.
 
-### Signed-peak spike detection
-
-The original `spike_detection.py` reference implementation was authored by Fiamma Liz Leites. NeuroScope's signed-peak operation is a separate implementation based on that method. The method attribution does not imply authorship or endorsement by a collaborator.
-
-## Architecture
+## Architecture at a glance
 
 ```mermaid
 flowchart LR
-  Files[Numeric files] --> Load[Loaders and lazy HDF5 sources]
-  Load --> Explore[Dataset profile and signal explorer]
-  Explore --> Store[Controlled data access]
-  Store --> Contracts[Typed scientific operation contracts]
-  Contracts --> Review[Researcher review and approval]
-  Review --> Runner[Operation runner]
-  Runner --> Results[Project history and scientific artifacts]
-  Assistant[OpenAI / Ollama adapter] --> Tools[Provider-neutral, allowlisted tools]
-  Tools --> Contracts
-  Libraries[Selected local libraries and Knowledge Packs] --> Tools
+    Files[Numeric files and configured sources] --> Ingest[Loaders and lazy HDF5 sources]
+    Ingest --> Explore[Dataset profiles and signal explorer]
+    Explore --> Access[Controlled data access]
+    Access --> Registry[Typed operation and capability registries]
+    Registry --> Runner[Validated prepare, approve, execute runner]
+    Runner --> Results[Project history and scientific artifacts]
+    Results --> Views[Scientific visualization and Analysis Library]
+    Pipelines[Reusable pipeline definitions] --> Runner
+    Assistant[Optional AI providers] --> Tools[Allowlisted, typed assistant tools]
+    Tools --> Registry
 ```
 
-Assistant tools can inspect permitted metadata and prepare an operation. Only the trusted application and operation runner can continue after researcher approval. Raw recordings are not exposed as assistant tools. External-provider requests require consent; any retrieved private document passage requires separate per-document consent. Local library scopes organize data but do not implement authentication, encryption, or collaborative access control.
+The scientific engine does not depend on PySide6 or an AI provider. The desktop interface, provider adapters, and assistant orchestration call into existing typed scientific contracts rather than reimplementing algorithms. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for component responsibilities and [docs/AI_SAFETY.md](docs/AI_SAFETY.md) for trust boundaries.
 
-## Install, run, and test
+## Install and run
 
-Python 3.10 or newer is declared in `pyproject.toml`. From the repository root:
+Python 3.10 or newer is declared in `pyproject.toml`.
 
-**Windows PowerShell**
+### Windows PowerShell
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 neuroscope
-python -m pytest -p no:cacheprovider
-python -m ruff check --no-cache src tests
 ```
 
-**macOS/Linux**
+### macOS or Linux
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
 neuroscope
-python -m pytest -p no:cacheprovider
-python -m ruff check --no-cache src tests
 ```
 
-The `dev` extra provides pytest and Ruff. The test suite uses synthetic fixtures and fake providers; it does not require API credentials or make live service calls. If Windows encounters temporary-path length limits, pass a short temporary directory with pytest's `--basetemp` option.
+The declared core dependencies include NumPy, SciPy, pandas, Matplotlib, PySide6, h5py, and Pydantic. Install optional integrations only when needed:
 
-The assistant is optional. Install `.[ai]` only for OpenAI; set `OPENAI_API_KEY` and `NEUROSCOPE_OPENAI_MODEL` in the launching process environment. Do not put credentials in project files. Ollama must be installed and started separately; NeuroScope does not install Ollama or download model weights. PDF extraction requires the optional `.[literature]` extra (`pypdf`) and does not provide OCR.
+```powershell
+python -m pip install -e ".[ai]"          # OpenAI adapter
+python -m pip install -e ".[literature]"  # PDF text extraction with pypdf
+```
 
-For desktop workflows, interactive exploration, quick sessions, channel navigation and manual acceptance checks, see [docs/GUI_GUIDE.md](docs/GUI_GUIDE.md). For offline assistant evaluations, see [docs/ASSISTANT_EVALUATION.md](docs/ASSISTANT_EVALUATION.md). For storage and recovery, see [docs/PROJECT_PERSISTENCE.md](docs/PROJECT_PERSISTENCE.md); for pipelines, see [docs/SCIENTIFIC_PIPELINES.md](docs/SCIENTIFIC_PIPELINES.md). Literature details are in [docs/SCIENTIFIC_LITERATURE_LIBRARY.md](docs/SCIENTIFIC_LITERATURE_LIBRARY.md), [docs/NEUROSCOPE_KNOWLEDGE_PACKS.md](docs/NEUROSCOPE_KNOWLEDGE_PACKS.md), and [docs/SCIENTIFIC_KNOWLEDGE_ENGINE.md](docs/SCIENTIFIC_KNOWLEDGE_ENGINE.md).
+OpenAI requires `OPENAI_API_KEY` and `NEUROSCOPE_OPENAI_MODEL` in the launching process environment. Never store credentials in project files. Ollama is installed and started separately; NeuroScope does not install it or download model weights. Both providers are optional, and scientific workflows can be used without them.
 
-## Evaluation and validation boundaries
+## First synthetic workflow
 
-Automated tests check data validation, deterministic algorithms, approval enforcement, persistence, provenance, synthetic ground-truth metrics, and assistant privacy/tool invariants. Synthetic metrics are computational checks, not biological performance estimates. Assistant evaluations use deterministic fixtures and fake providers by default; optional live-provider evaluations are separately invoked and can incur charges. The scientific benchmark rubric requires human assessment and is not an independent expert validation.
+1. Start NeuroScope from the repository root with the command above.
+2. Choose **Load** and open `examples/synthetic_neural_recording/demo_recording.mat`.
+3. In the Dataset Setup Wizard, review the available numeric variables and configure the signal kind, orientation, rate, and units from the accompanying `metadata.json`. Confirm only values established by that documentation.
+4. Explore the selected signal in **Signal & detections**. Use **Analysis Library** to inspect the registered detector contracts and prerequisites.
+5. Choose a detector, set its explicit threshold, and click **Detect Spikes**. Open **Waveforms** or **ISIs** to inspect the compatible detection. For `calcMUA`, confirm the required metadata and review the operation warnings before running.
 
-No genuine MATLAB-generated v7.3 recording or private research dataset is included in this repository. MATLAB v7.3 tests use synthetic HDF5 fixtures. No live model evaluation, clinical validation, or general biological validation is claimed.
+The demo dataset is synthetic and has a deterministic generator in `examples/synthetic_neural_recording/generate_dataset.py`. The data, generator configuration, seed, and ground-truth tables are kept distinct. The demo is not a research recording and its results are not biological validation.
 
-## Known limitations and not implemented
+## Screenshots
 
-- No spike sorting, PSTH, broad preprocessing/filtering suite, verified acquisition synchronization across modalities, or advanced population analyses.
-- No OCR, full-text download, embeddings/vector RAG, public Knowledge Pack marketplace, network synchronization, or multi-user library permissions.
-- PDF extraction depends on optional `pypdf`; scientific layout, equations, and tables may not extract faithfully.
-- Provider responses can be incorrect. Consent, typed contracts, local validation, and researcher approval constrain application actions but do not guarantee answer quality.
-- OpenAI use may incur charges and is subject to provider retention policies. Local Ollama is offline only when configured to a loopback service.
-- No MATLAB parity claim is made for `calcMUA` without MATLAB reference outputs. Synthetic validation does not establish biological validity.
+No verified public application screenshots are included yet. See [docs/screenshots/README.md](docs/screenshots/README.md) for the manual capture checklist. Add only genuine screenshots from the running application after confirming they contain no private recordings, credentials, personal paths, or sensitive project information.
 
-The root MIT license applies only to NeuroScope-owned material by Fiamma Liz Leites; third-party or collaborator-owned material is excluded and remains subject to its own terms. File-level authorship and redistribution rights still require final review before publication. Preserve third-party notices. A project license does not replace dependency obligations; in particular, review PySide6's applicable LGPL/GPL or commercial distribution terms before bundling or distributing the application. Do not treat this source-only prototype review as legal advice.
+## Scientific provenance
+
+### calcMUA — method and implementation provenance
+
+The calcMUA approach implemented in NeuroScope AI is based on a scientific method developed by Dr. Cecilia Herbert. Fiamma Liz Leites independently implemented this method in MATLAB as `calcmua_verFi.m`, using Herbert's algorithm as a methodological reference. NeuroScope AI provides a separate Python implementation based on Leites' MATLAB implementation.
+
+The calculation is also used in a collaborative preprint coauthored by Herbert and Leites: Leites, F. L., Herbert, C. T., Boari, S., Cignoli, F. I., Mindlin, G. B., & Amador, A. (2026). *Low-dimensional neural dynamics underlying rhythmic vocal behavior in songbirds*. Preprint. [https://doi.org/10.64898/2026.03.28.715006](https://doi.org/10.64898/2026.03.28.715006). This preprint provides scientific context; it is not presented as publication of Herbert's original source code or as the first introduction of the method. This acknowledgment does not imply that Dr. Herbert authored, developed, contributed code to, or endorses NeuroScope AI. Numerical parity with MATLAB-generated reference outputs has not been established.
+
+The original Python `spike_detection.py` reference implementation was authored by Fiamma Liz Leites. NeuroScope's signed-peak operation is a separate implementation based on that reference. Source-method attribution does not itself establish redistribution rights for reference materials.
+
+## Validation and limits
+
+Automated tests cover data validation, deterministic algorithms, operation contracts, approvals, persistence, provenance, synthetic ground-truth evaluation, GUI workflows, and assistant privacy/tool invariants. A passing software test is not an expert scientific review.
+
+- MATLAB v7.3 support is tested with synthetic HDF5 fixtures; a genuine MATLAB-generated file has not been validated here.
+- `calcMUA` has no established MATLAB numerical-parity result.
+- Synthetic detection/evaluation does not estimate biological performance.
+- Relative-time linking is a navigation convenience; a shared acquisition origin or cross-modal alignment is not verified.
+- PSTH, broad filtering, general acoustic/behavioral feature analysis, sorted-unit import, advanced population analyses, OCR/vector RAG, and AI-generated analysis code are not implemented.
+- Provider adapters have deterministic mock coverage. This does not establish live-model reliability. Provider outputs can be wrong.
+- Public scientific scope, architecture, validation boundaries, and plans are documented in [`ROADMAP.md`](ROADMAP.md), [`docs/VISION.md`](docs/VISION.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/SCIENTIFIC_VALIDATION.md`](docs/SCIENTIFIC_VALIDATION.md), and [`docs/AI_SAFETY.md`](docs/AI_SAFETY.md).
+
+## Tests and code checks
+
+From an activated project environment, run:
+
+```powershell
+python -m pytest -q -p no:cacheprovider
+python -m ruff check --no-cache .
+git diff --check
+```
+
+Tests use deterministic synthetic fixtures and fake providers by default; no API credentials or live external model calls are needed. The Matplotlib/Qt high-DPI deprecation warnings are compatibility debt and do not indicate scientific validation.
+
+## Licensing
+
+The root MIT license applies only to NeuroScope-owned material by Fiamma Liz Leites. Third-party or collaborator-owned materials are not automatically covered by it and remain subject to their own terms. Preserve their notices and review file-level provenance before redistribution. A project license does not replace dependency obligations; review PySide6's applicable LGPL/GPL or commercial terms before bundling or distributing the application.

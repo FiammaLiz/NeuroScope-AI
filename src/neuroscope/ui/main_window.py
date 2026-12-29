@@ -194,6 +194,12 @@ from ..signal_sources import (
     SignalSourceRegistry,
     SignalSubplot,
 )
+from .analysis_library import (
+    AnalysisLibraryDialog,
+    AnalysisLibraryEntry,
+    LibraryStatus,
+    analysis_library_entries,
+)
 from .appearance import (
     AppearanceSettingsDialog,
     ThemeName,
@@ -902,6 +908,7 @@ class MainWindow(QMainWindow):
         self._sidebar_collapsed = False
         self._assistant_panel_collapsed = True
         self.assistant_dialog: QDialog | None = None
+        self.analysis_library_dialog: AnalysisLibraryDialog | None = None
         self._literature_store: LiteratureLibraryStore | None = None
         self._waveform_preview_timer = QTimer(self)
         self._waveform_preview_timer.setSingleShot(True)
@@ -945,6 +952,13 @@ class MainWindow(QMainWindow):
         self.configured_variables_button.setToolTip("Open a configured variable from the active MATLAB file.")
         self.configured_variables_button.setEnabled(False)
         self.configured_variables_button.clicked.connect(self.open_configured_variable)
+        self.analysis_library_button = QPushButton("Analysis Library", top)
+        self.analysis_library_button.setObjectName("analysisLibraryButton")
+        self.analysis_library_button.setAccessibleName("Scientific Analysis Library")
+        self.analysis_library_button.setToolTip(
+            "Browse available scientific operations and planned methods."
+        )
+        self.analysis_library_button.clicked.connect(self._open_analysis_library)
         self.edit_metadata_button = QPushButton("Edit variable metadata…")
         self.edit_metadata_button.setText("Metadata")
         self.edit_metadata_button.setToolTip("Review or edit metadata for the active variable.")
@@ -979,6 +993,7 @@ class MainWindow(QMainWindow):
         self.focus_mode_button.toggled.connect(self._set_focus_mode)
         top.addWidget(self.load_button)
         top.addWidget(self.configured_variables_button)
+        top.addWidget(self.analysis_library_button)
         top.addWidget(self.edit_metadata_button)
         self.project_label.setMinimumWidth(100)
         self.project_label.setMaximumWidth(190)
@@ -2311,6 +2326,117 @@ class MainWindow(QMainWindow):
             self,
         )
         dialog.exec()
+
+    def _analysis_library_workflows(self) -> tuple[AnalysisLibraryEntry, ...]:
+        """Expose implemented non-operation workflows only when their UI exists."""
+        entries: list[AnalysisLibraryEntry] = []
+        if (
+            hasattr(self, "pipeline_service")
+            and hasattr(self, "workspace_tabs")
+            and any(
+                self.workspace_tabs.tabText(index) == "Pipelines"
+                for index in range(self.workspace_tabs.count())
+            )
+        ):
+            entries.append(
+                AnalysisLibraryEntry(
+                    entry_id="workflow.pipelines",
+                    title="Reusable scientific pipelines",
+                    category="Custom pipelines and AI",
+                    status=LibraryStatus.AVAILABLE,
+                    purpose=(
+                        "Compose registered typed operations into validated, "
+                        "approval-bound pipeline graphs."
+                    ),
+                    compatible_data=("inputs accepted by registered operations",),
+                    inputs=("typed operation nodes and explicit bindings",),
+                    prerequisites=(
+                        "node contracts and required researcher approvals",),
+                    outputs=("pipeline execution records and scientific artifacts",),
+                    limitations=(
+                        "Pipelines do not enable arbitrary generated-code execution.",
+                    ),
+                    action_key="pipelines",
+                )
+            )
+        if (
+            self.assistant_dialog is not None
+            and hasattr(self, "assistant_floating_button")
+        ):
+            entries.append(
+                AnalysisLibraryEntry(
+                    entry_id="workflow.assistant",
+                    title="Human-supervised scientific assistant",
+                    category="Custom pipelines and AI",
+                    status=LibraryStatus.AVAILABLE,
+                    purpose=(
+                        "Inspect allowlisted context, describe registered operations, "
+                        "and prepare typed proposals for researcher review."
+                    ),
+                    compatible_data=(
+                        "permitted metadata and summaries; raw signal samples are not sent",
+                    ),
+                    inputs=("typed tool inputs and explicit source references",),
+                    prerequisites=(
+                        "provider must be configured; external sharing requires consent; execution requires trusted researcher approval",
+                    ),
+                    outputs=("grounded summaries and non-executing proposals",),
+                    limitations=(
+                        "Provider responses may be incorrect; mocked evaluation does not establish reliability.",
+                    ),
+                    action_key="assistant",
+                )
+            )
+        return tuple(entries)
+
+    def _open_analysis_library(self, _checked: bool = False) -> None:
+        entries = analysis_library_entries(
+            self.operation_registry,
+            self.signal_capability_registry,
+            self._analysis_library_workflows(),
+        )
+        if self.analysis_library_dialog is None:
+            self.analysis_library_dialog = AnalysisLibraryDialog(
+                entries, self._open_library_entry, self
+            )
+        else:
+            self.analysis_library_dialog.set_entries(entries)
+        self.analysis_library_dialog.show()
+        self.analysis_library_dialog.raise_()
+        self.analysis_library_dialog.activateWindow()
+
+    def _open_library_entry(self, entry: AnalysisLibraryEntry) -> None:
+        """Route available catalogue entries into established application paths."""
+        if entry.status is not LibraryStatus.AVAILABLE:
+            return
+        action = entry.action_key
+        if action in {
+            "detections", "waveforms", "isi", "mua", "spectrogram", "envelope"
+        }:
+            self._open_analysis_launcher(action)
+            return
+        if action == "audio-oscillogram":
+            self._add_selected_to_signal_view()
+            return
+        if action == "signal-exploration":
+            if self.active_dataset is None:
+                self.statusBar().showMessage(
+                    "Load and configure a dataset to explore its signals.", 5000
+                )
+                return
+            self.workspace_tabs.setCurrentIndex(0)
+            return
+        if action == "pipelines":
+            for index in range(self.workspace_tabs.count()):
+                if self.workspace_tabs.tabText(index) == "Pipelines":
+                    self.workspace_tabs.setCurrentIndex(index)
+                    return
+        if action == "assistant":
+            self._open_assistant_window()
+            return
+        self.statusBar().showMessage(
+            "This implemented capability has no workspace route yet.", 5000
+        )
 
     def _open_analysis_launcher(self, action_name: str) -> None:
         """Open an existing analysis context without duplicating its controls."""

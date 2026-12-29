@@ -1,4 +1,5 @@
 from neuroscope.analysis.isi_operation import register_isi_analysis
+from neuroscope.analysis.mua_average_operation import register_mua_average
 from neuroscope.analysis.mua_operation import register_calc_mua
 from neuroscope.analysis.registry import OperationRegistry
 from neuroscope.analysis.signed_peak_operation import register_signed_peak_detector
@@ -15,6 +16,7 @@ def _registry():
     register_waveform_extraction(operations)
     register_isi_analysis(operations)
     register_calc_mua(operations)
+    register_mua_average(operations)
     return SignalCapabilityRegistry(operations.list_operations())
 
 
@@ -87,3 +89,11 @@ def test_operation_capability_preserves_metadata_and_event_prerequisites():
     assert isi is not None
     assert "successful compatible detector event collection" in isi.prerequisites
     assert isi.compatible_input_artifacts == ("detector-event-collection",)
+
+    average = registry.operation_for("neuroscope.mua.average-traces")
+    assert average is not None
+    assert average.source_modalities == ("mua",)
+    assert average.compatible_input_artifacts == (
+        "persistent-mua-trace-artifact",
+    )
+    assert "two or more explicitly selected compatible MUAtrace artifacts" in average.prerequisites

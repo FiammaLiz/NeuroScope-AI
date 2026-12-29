@@ -55,7 +55,7 @@ The original Python `spike_detection.py` reference implementation was authored b
 
 ### Implemented and covered by automated tests
 
-The current source includes NPY/CSV/TXT/classic MAT and MATLAB v7.3/HDF5 numeric loading, dataset exploration, explicit metadata confidence states, two distinct spike detector operations, synthetic ground-truth evaluation, waveform extraction, ISI analysis, the MATLAB-derived `calcMUA` operation, MUAtrace averaging, operation approval/provenance, project persistence, reusable pipelines, assistant providers/tools/proposals, local literature libraries, and Knowledge Packs. The GUI exposes the implemented workflows. Tests establish software behavior for their fixtures and contracts; they are not biological validation.
+The current source includes NPY/CSV/TXT/classic MAT and MATLAB v7.3/HDF5 numeric loading, dataset exploration, explicit metadata confidence states, two distinct spike detector operations, synthetic ground-truth evaluation, waveform extraction, ISI analysis, the MATLAB-derived `calcMUA` operation, MUAtrace averaging, operation approval/provenance, project persistence, reusable pipelines, assistant providers/tools/proposals, local literature libraries, Knowledge Packs, and a registry-backed Analysis Library. The GUI exposes independent numeric sources and audio display transforms with source-relative navigation. Tests establish software behavior for their fixtures and contracts; they are not biological validation.
 
 ### Implemented but not independently or scientifically validated
 
@@ -63,7 +63,7 @@ MATLAB v7.3 behavior is tested using synthetic HDF5 fixtures; no genuine MATLAB-
 
 ### Planned or deferred
 
-PSTH, broad preprocessing, multimodal clock synchronization, audio/behavior analysis, advanced population/statistical analyses, OCR, embedding/vector retrieval, broad full-text literature synthesis, and generated analysis modules are not implemented as general capabilities. Candidate methods elsewhere in this document describe research scope, not available operations.
+PSTH, general filtering, acoustic/behavioral feature analysis beyond current display transforms, verified shared-acquisition synchronization, sorted-unit interoperability, advanced population/statistical analyses, OCR, embedding/vector retrieval, broad full-text literature synthesis, and generated analysis modules are not implemented as general capabilities. Relative-time viewport linking is not acquisition synchronization. Candidate methods elsewhere in this document describe research scope, not available operations.
 
 Every composable operation should declare inputs and required metadata; parameters and validation; outputs and output metadata; warnings and limitations; provenance; and dependencies on prior operations. Pipelines should be reusable across interfaces without duplicating algorithms. Intermediate outputs should be inspectable. Reuse unaffected upstream results when valid, and consider segmented visualization/lazy loading for large recordings; profile before selecting optimizations.
 

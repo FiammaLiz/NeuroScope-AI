@@ -1,85 +1,87 @@
-# NeuroScope AI Roadmap
+# NeuroScope AI development roadmap
 
-## Intended MVP target
+This roadmap describes development direction, not delivery dates or guaranteed releases. Status labels refer to software implementation in this repository. They do not imply independent scientific validation.
 
-This is the product target, not a statement that all listed capabilities are implemented.
+## Status key
 
-One complete interactive, offline-capable synthetic neural-signal workflow: dataset loading/characterization; independent raw exploration/navigation; comparison of two distinct spike detectors with selectable positive/negative polarity; waveform extraction and ISI inspection; PSTH as the single activity analysis; minimal persistence/provenance sufficient to save and reopen the synthetic experiment; and a basic approval gate introduced with the minimal operation contract before any analysis operation can execute. Preprocessing is optional and is not a prerequisite for detector comparison; include it in the MVP only if a specific scientific justification is agreed. Users adjust parameters, compare configurations and inspect intermediate results, with immediate feedback where feasible. The MVP excludes MUA, complete project memory, reusable pipeline graphs, broad assistant capabilities, multimodal processing, advanced population methods, automatic module generation, local LLM support, literature search and autoencoders. Phases 4 and 5 complete and generalize the MVP foundations.
+- **Available:** implemented in this repository and executable or usable when its documented prerequisites are met.
+- **Partially implemented:** some user-facing or infrastructural pieces exist, while important scientific behavior or validation remains outstanding.
+- **Next milestone:** a prioritized direction that is not yet available as a general scientific operation.
+- **Planned:** a future objective without a current implementation.
 
-This original MVP boundary predates later implementation work: MUA, project persistence/pipelines, assistant providers, literature libraries, and Knowledge Packs have since been added. PSTH and the other deferred analyses below remain unimplemented. Phase descriptions retain their original planned sequence and acceptance criteria; the implementation status labels and snapshot below supersede future-tense wording where work has since landed.
+## Current milestone — Scientific workspace consolidation
 
-## Phases
+**Status: partially implemented; manual workstation review remains.**
 
-### Phase 0 — Specification (implemented; specifications remain maintained)
+Implemented components include dataset configuration and metadata confidence, simultaneous independent signal sources, audio oscillograms/spectrograms/envelopes, configurable appearance, compact analysis controls, source-aware navigation, registered scientific operations, project persistence, reusable pipelines, and assistant proposals with explicit approval.
 
-Define product principles, modalities, data contracts, assistant approval model and validation strategy. Deliver documentation, not scientific features.
+Relative-time plot navigation can link displayed sources with confirmed sampling rates and new views can inherit the current relative viewport. It is a navigation convenience relative to each source's sample zero. It does not confirm a shared acquisition origin or establish verified cross-modal synchronization. Manual mouse, resize, and display-scaling review on the target Windows workstation remains necessary.
 
-### Phase 1 — Ingestion and characterization (implemented and test-covered)
+The Analysis Library exposes registered operations and implemented display workflows and labels future capabilities separately. It is a discovery surface, not a promise that each registered operation is compatible with every loaded dataset.
 
-Stabilize NPY/CSV/TXT/MAT parsing, variable selection, validation, orientation and metadata states. Keep complex/nested MATLAB structures unsupported until defined and tested. Exit on focused synthetic reader tests and clear limitations.
+## Milestone 2 — Signal processing and acoustic analysis
 
-### Phase 2 — Exploration and preprocessing (exploration implemented; preprocessing remains optional/planned)
+**Status: next milestone.** Existing oscillogram, spectrogram, RMS envelope, Hilbert envelope, and explicitly associated imported-envelope views remain available. They are display operations and do not imply calibrated sound pressure or a general acoustic feature analysis suite.
 
-Add independent dataset inspection and navigation: metadata/status display, channel selection, timestamp-aware views where rate is confirmed, interval selection and raw signal visualization. This phase must work without a preprocessing filter. Preprocessing remains optional; if justified, specify its scientific purpose and settings separately, preserve filter phase/artifact masks/provenance, and validate it without making it a prerequisite for detector comparison.
+Potential scientific operations include explicit high-pass, low-pass, band-pass, and notch filters; LFP extraction; acoustic onset/offset detection; periodicity and event segmentation; fundamental-frequency and harmonic characterization; spectral entropy; power spectral density; and configurable behavioral feature extraction. Each method needs an explicit contract for units, parameters, phase, boundaries, time coordinates, output semantics, and provenance. Filtering is not a universal prerequisite for existing detectors.
 
-### Phase 3 — First analyses (analysis workflow implemented; PSTH remains planned)
+## Milestone 3 — Epoch collections and event-based neuroscience
 
-Define the minimal operation contract and basic approval gate before exposing analysis execution. Every analysis operation, whether initiated directly or proposed by an assistant, must pass through the gate and require explicit user confirmation before execution. Then build the deterministic synthetic workflow; compare the current median-centered-MAD detector with the owner-authored median-absolute-amplitude detector and allow positive/negative polarity; add waveform extraction, ISI summaries and PSTH. Preprocessing is not required to validate detector comparison. Acceptance: (1) report sensitivity, false positives, timing error and waveform recovery separately against ground truth, with numeric targets agreed before validation; (2) fixed seed/configuration reproduces generated data and results; (3) invalid parameters and missing metadata are rejected; (4) interactive changes correctly update dependent outputs and intermediate results are inspectable; (5) PSTH event/trial schema, units, bins, empty-trial handling, edges and normalization are defined and tested; (6) project save/reopen preserves the generated recording, generator configuration/seed, ground-truth tables and analysis results as distinct artifacts; regeneration from seed must not silently replace the stored recording; (7) the gate blocks every operation until explicit confirmation. Phase 4 expands approval/provenance and persistence into full project memory and reusable graphs; Phase 5 adds typed assistant proposals, deterministic contract validation, richer inspection/recommendations and memory integration. Numeric detection targets remain unresolved and must be agreed before validation. Synthetic acceptance is not biological validation.
+**Status: planned.** Add reusable interval and trial collections with source references, explicit event annotations, and alignment rules. Potential analyses include raster plots, PSTH, event-triggered averages, baseline correction, and stimulus-aligned responses.
 
-### Phase 4 — Project persistence and pipelines (implemented; structured decision memory remains incomplete)
+Specify event/trial identity, bin edges, empty-trial handling, missing observations, exposure duration, padding/truncation, normalized time, and physical-time conventions before implementation. Missing observations must not be treated as zero activity.
 
-Expand MVP persistence into complete structured project memory, reusable operation graphs and pipelines, scientific decision records (choice, rationale, relevant rejected alternatives and unresolved questions), full provenance, dependency tracking/invalidation, robust project reopening and reproducibility. Keep decisions distinct from chat. Avoid overwrite-by-default and validate deterministic replay.
+## Milestone 4 — Time-series relationships
 
-### Phase 5 — AI assistant (provider and proposal workflows implemented; live reliability unverified)
+**Status: planned.** Evaluate autocorrelation, cross-correlation, lag estimation, sliding-window relationships, DTW, coherence, phase synchronization, mutual information, transfer entropy, and surrogate-based statistical methods.
 
-Expand the MVP approval gate into provider-independent orchestration, typed analysis proposals, deterministic validation against operation contracts, richer dataset inspection/recommendations, and structured project-memory integration. Validate parameter/metadata checks and approval enforcement. Preserve offline use and consent-based external context.
+Require explicit compatible timebases, windows, lag sign, normalization, missing-data behavior, and resampling choices. Correlation alone does not establish causality. Do not reuse excluded, unpublished, collaborator-authored, or third-party research implementations without source-level rights and scientific review.
 
-### Phase 6 — Multimodal analysis (planned)
+## Milestone 5 — External spike-sorting interoperability
 
-Add audio, pressure and behavioral adapters, clock synchronization, acoustic/spectral features, event-related coupling and correlation. Test known offsets/drift and lag direction synthetically. Keep correlation descriptive unless inference is calibrated.
+**Status: planned.** Investigate importing Kilosort, Phy, SpikeInterface, and NWB outputs rather than developing a competing internal sorter. Future views may include curated units, unit-specific events and waveforms, unit selection, raster/ISI/autocorrelogram displays, and supported quality metrics.
 
-### Phase 7 — Advanced methods (planned)
+Before association, validate source identity, sample rate, channel maps, unit/event identity, and timestamp coordinates. Never infer a match from similar shape or duration.
 
-Evaluate population analyses, PCA/autoencoders, DTW/similarity, statistical workflows in Python and R, adaptive MUA, local models, generated modules, plugins and alternate UIs. Treat R as a first-class statistical environment. Use language-independent contracts where practical, with Python/R adapters, dataset/design metadata, dependency/version checks, reproducible execution, provenance, consistent results and visualization. Do not automatically translate legacy scripts. Any future method reuse requires source-level authorship, dependency, license, permission, and scientific-assumption review. Do not publish unpublished experimental results or confidential laboratory methodology without explicit researcher approval.
+## Milestone 6 — Population dynamics
 
-## Initial synthetic demo configuration (proposal, not platform defaults)
+**Status: planned.** Explore population activity matrices, PCA/SVD/ICA, factor analysis, latent trajectories, jPCA, UMAP/t-SNE, and neural-behavioral decoding. Record preprocessing, feature selection, scaling, random seeds, partitions, model settings, and evaluation. Distinguish exploratory representations from predictive validation and prevent data leakage.
 
-Use a small configuration record with every value explicit and editable: four channels, two seconds per recording, 30,000 samples/second, amplitude unit `µV`, configurable per-channel Gaussian noise standard deviation, and configurable spike templates with polarity, peak amplitude, component widths and sample/time placement. Add optional event markers and trial/condition tables. These values describe a first demo profile only; they are not inferred metadata or universal defaults.
+## Milestone 7 — Reusable scientific pipelines
 
-Keep four artifacts distinct: (1) generated recording samples, saved as the experiment data; (2) generator configuration and seed; (3) ground-truth spike/event tables; and (4) analysis results. Seed-based regeneration is an explicit reproducibility operation and never implicitly replaces the stored recording.
+**Status: core graph and approval workflow available; broader automation planned.** Registered operation nodes, typed inputs, explicit dependencies, validation, researcher approval, execution records, project persistence, and historical artifact reuse are implemented.
 
-## Recommended first implementation task
+Potential extensions include batch processing, parameter sweeps, reusable templates, custom Python operations, user-configured analysis buttons, and reproducible reports. Any custom-code path requires independent source review, permissions, dependency control, isolation, resource limits, validation, and explicit researcher approval. Do not auto-translate legacy scripts.
 
-Implement and test the deterministic synthetic recording generator. It creates the controlled data and ground truth required by detector comparison, waveform extraction, ISI and PSTH validation, without altering the existing detector. The task should return the recording, configuration/seed and ground-truth tables as separate values; tests should verify deterministic regeneration, positive/negative events, sample/time mapping, parameter validation and passage through the ordinary save/load path. Saving or regenerating must not conflate or silently replace the stored recording.
+## Milestone 8 — Neural networks and advanced machine learning
 
-## Cross-cutting operation contract and responsiveness
+**Status: planned.** Potential models include dense/convolutional/variational autoencoders, Siamese networks, CNNs, LSTM/GRU models, and a researcher-configured builder. Keras is only a candidate backend pending dependency, licensing, hardware, and performance review. Record training configuration, seeds, partitions, weights, and diagnostics; begin with CPU-manageable workflows.
 
-Each operation declares inputs/required metadata; parameters/validation; outputs/output metadata; warnings/limitations; provenance; and dependencies on prior operations. The basic approval gate is implemented, and assistant proposals use that same execution path. No analysis runs without explicit approval. Pipelines are composable and reusable across interfaces; methods are implemented once. Support interactive parameter exploration and intermediate inspection. For large recordings consider segmented visualization/lazy loading; profile before choosing optimizations and reuse unaffected intermediates when valid.
+## Milestone 9 — AI-generated scientific analyses
 
-## Scientific provenance and reuse boundaries
+**Status: planned; code generation and execution are not implemented.** A future assistant may help state a method, inspect available contracts, compose existing operations, propose custom code only where necessary, and prepare validation material for researcher review. Generated code must not execute automatically. Future work requires code inspection, isolation, constrained filesystem/network access, explicit dependencies, resource limits, synthetic validation, complete provenance, and explicit approval.
 
-The calcMUA method provenance and the distinction between its method, MATLAB implementation, and NeuroScope Python implementation are documented in `SCIENTIFIC_SCOPE.md` and `README.md`. The original signed-peak Python reference was authored by Fiamma Liz Leites; NeuroScope maintains a separate implementation based on that reference. These attributions do not establish redistribution rights for any reference file or imply endorsement. Review each source's authorship, license, dependencies, permissions, and scientific assumptions before reuse. Do not publish confidential laboratory protocols or unpublished results without explicit approval.
+## Milestone 10 — Multimodal experimental expansion
 
-## Dependencies and milestones
+**Status: planned.** Candidate modalities include video/pose, tracking exports such as DeepLabCut and SLEAP, position and movement, stimulus/event tables, TTL and digital events, optical recordings, calcium imaging, intracellular/patch-clamp, multielectrode arrays, EEG, and additional sensors.
 
-Metadata/timebases precede preprocessing and event analyses. Synchronization and trial schemas precede PSTH/coupling. Ground truth precedes detector performance claims. Provenance precedes caching/assistant memory. Registry validation precedes tool execution. Statistical hierarchy and upstream selection review precede inferential reporting.
+Preserve per-source clocks and make mappings explicit. Matching duration or sample count is not evidence of synchronization. Expand using deterministic fixtures and appropriately licensed public data before considering private data.
 
-## Current implementation status (November 2026)
+## Cross-cutting scientific requirements
 
-### Implemented and automated-test covered
+- Keep species, preparation, recording technique, experimental paradigm, signal modality, and computational compatibility conceptually separate.
+- Preserve confirmed, inferred, and unknown metadata; do not invent rates, units, time origins, or signal semantics.
+- Every operation declares its input/metadata contract, validated parameters, output schema, warnings/limitations, provenance, and dependencies.
+- Keep operations independent of GUI and model providers. Pipelines compose registered operations rather than copying their implementations.
+- Support bounded/lazy reads where available, and profile before adding premature optimization.
+- Treat synthetic validation as software/scientific-method debugging, not biological validation.
+- Require human review of assistant-proposed actions and preserve data privacy by default.
 
-The current repository contains a PySide6 desktop application; numeric NPY/CSV/TXT/classic MAT and lazy MATLAB v7.3/HDF5 loading; dataset exploration; typed metadata and scientific operation contracts; explicit prepare/review/approve/execute lifecycle; two separate spike detector operations; synthetic recordings and polarity-aware evaluation; waveform extraction; ISI analysis; MATLAB-derived `calcMUA`; MUAtrace averaging; persistent projects/artifacts; reusable pipelines; provider-neutral assistant tools and operation proposals; OpenAI and Ollama adapters; local scientific libraries; and Knowledge Packs. The tests use deterministic fixtures and fake provider transports where relevant. They verify software contracts, not biological validity.
+## Related documents
 
-### Implemented but not independently or scientifically validated
-
-The v7.3 tests use synthetic HDF5 fixtures; genuine MATLAB-generated files have not been validated. `calcMUA` has no MATLAB reference-output parity result. Mocked provider tests do not establish live OpenAI or Ollama response reliability. No biological performance claim or real-recording validation is made here.
-
-### Planned or deferred
-
-PSTH, broad preprocessing, multimodal synchronization, audio/behavior analyses, advanced population and statistical methods, OCR, embedding/vector retrieval, broad literature synthesis, and generated analysis modules remain planned or deferred. `PRODUCT_VISION.md` and `SCIENTIFIC_SCOPE.md` describe these boundaries and the scientific questions that remain open.
-
-## Risks and open decisions
-
-Risks include silent metadata ambiguity, an over-large MVP, mistaking synthetic validation for biological validation, collaborator/third-party code provenance, uncalibrated surrogate inference, dependent windows, UI performance and privacy. Address them with explicit metadata, one synthetic end-to-end workflow, independent validated implementations, calibrated nulls, and local-by-default processing.
-
-Decide: synthetic signal units and initial demo; portable project format; scale/performance target; next file formats; AI provider and consent UX; file-specific source ownership, licensing, and redistribution questions. Do not include materials whose distribution rights remain unresolved.
+- [Product and scientific vision](docs/VISION.md)
+- [Implemented architecture and boundaries](docs/ARCHITECTURE.md)
+- [Scientific validation policy and current evidence](docs/SCIENTIFIC_VALIDATION.md)
+- [Assistant trust boundaries](docs/AI_SAFETY.md)
+- [Scientific scope](SCIENTIFIC_SCOPE.md)
+- [Assistant design](ASSISTANT_DESIGN.md)
