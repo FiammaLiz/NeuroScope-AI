@@ -11,7 +11,7 @@ flowchart TB
     SourcesRegistry --> Access[Controlled DataReference access]
     Operations[Typed operation definitions] --> Registry[OperationRegistry]
     Registry --> Capabilities[Signal capability catalog]
-    Capabilities --> Library[Analysis Library and UI launchers]
+    Capabilities --> Library[Analysis Library and contextual tools]
     Access --> Runner[Prepare, approve, execute runner]
     Registry --> Runner
     Runner --> Records[Execution history and project artifacts]

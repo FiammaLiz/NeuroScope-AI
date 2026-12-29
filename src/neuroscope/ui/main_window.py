@@ -1027,6 +1027,7 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(QLabel("Dataset explorer"))
         self.dataset_explorer = QTreeWidget()
         self.dataset_explorer.setHeaderHidden(True)
+        self.dataset_explorer.setTextElideMode(Qt.ElideMiddle)
         self.dataset_explorer.setMaximumHeight(360)
         self.dataset_explorer.setMinimumHeight(100)
         self.dataset_explorer.setToolTip(
@@ -1107,7 +1108,7 @@ class MainWindow(QMainWindow):
         self.profile_view.hide()
         self.dataset_summary_label = QLabel("No active variable")
         self.dataset_summary_label.setWordWrap(True)
-        self.dataset_summary_label.setMaximumHeight(52)
+        self.dataset_summary_label.setMaximumHeight(72)
         self.dataset_summary_label.setMinimumWidth(0)
         self.dataset_summary_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.dataset_summary_label.setToolTip("Active variable, units, and metadata confirmation state.")
@@ -1666,6 +1667,13 @@ class MainWindow(QMainWindow):
         selection_actions = QHBoxLayout()
         selection_summary = QHBoxLayout()
         self.snap_to_event_check = QCheckBox("Snap to nearest detected spike")
+        self.open_detection_controls_button = QPushButton("Detection controls…")
+        self.open_detection_controls_button.setToolTip(
+            "Configure and run spike detection for the active signal and channel."
+        )
+        self.open_detection_controls_button.clicked.connect(
+            self._open_detection_settings
+        )
         self.interval_select_button = QPushButton("Select interval")
         self.interval_select_button.setCheckable(True)
         self.clear_interval_button = QPushButton("Clear interval")
@@ -1674,6 +1682,7 @@ class MainWindow(QMainWindow):
         self.show_waveform_inspector_check.toggled.connect(self._toggle_waveform_inspector)
         self.signal_selection_label = QLabel("No active selection")
         selection_actions.addWidget(self.snap_to_event_check)
+        selection_actions.addWidget(self.open_detection_controls_button)
         selection_actions.addWidget(self.interval_select_button)
         selection_actions.addWidget(self.clear_interval_button)
         selection_summary.addWidget(self.show_waveform_inspector_check)
@@ -2214,28 +2223,6 @@ class MainWindow(QMainWindow):
         self.assistant_floating_button = _RobotAssistantButton()
         self.assistant_floating_button.clicked.connect(self._open_assistant_window)
         self.assistant_toggle_button = self.assistant_floating_button
-        self.analysis_launcher_toolbar = QToolBar("Scientific analysis launchers", self)
-        self.analysis_launcher_toolbar.setMovable(False)
-        self.analysis_launcher_toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self.analysis_launcher_buttons = {}
-        for label, action_name, tooltip in (
-            ("Detections", "detections", "Open spike detection controls."),
-            ("Waveforms", "waveforms", "Open waveform exploration and controls."),
-            ("ISI", "isi", "Open inter-spike interval exploration and controls."),
-            ("MUAtrace", "mua", "Open calcMUA controls and results."),
-            ("Spectrogram", "spectrogram", "Configure and add an audio spectrogram."),
-            ("Envelope", "envelope", "Configure and add an audio envelope."),
-        ):
-            button = QPushButton(label, self.analysis_launcher_toolbar)
-            button.setObjectName(f"analysisLauncher_{action_name}")
-            button.setToolTip(tooltip)
-            button.setMinimumWidth(72)
-            button.clicked.connect(
-                lambda _checked=False, selected=action_name: self._open_analysis_launcher(selected)
-            )
-            self.analysis_launcher_buttons[action_name] = button
-            self.analysis_launcher_toolbar.addWidget(button)
-        right_layout.addWidget(self.analysis_launcher_toolbar)
         self.workspace_surface = QWidget()
         surface_layout = QGridLayout(self.workspace_surface)
         surface_layout.setContentsMargins(0, 0, 0, 0)
@@ -2723,7 +2710,7 @@ class MainWindow(QMainWindow):
 
     def _update_signal_capability_controls(self) -> None:
         """Reflect configured modality without treating inferred labels as confirmed."""
-        if not hasattr(self, "analysis_launcher_buttons"):
+        if not hasattr(self, "add_signal_plot_button"):
             return
         active = self._active_signal_capability()
         ready_operations = {
@@ -2732,73 +2719,19 @@ class MainWindow(QMainWindow):
             if not self._operation_metadata_blockers(item)
         }
         active_ids = set(ready_operations)
-        target_requirements = {
-            "detections": {NEGATIVE_DETECTOR_ID, SIGNED_PEAK_ID},
-            "waveforms": {"neuroscope.spike.extract-waveforms"},
-            "isi": {"neuroscope.spike.analyze-isi"},
-            "mua": {CALC_MUA_ID},
-        }
-        for action, required in target_requirements.items():
-            button = self.analysis_launcher_buttons.get(action)
-            if button is None:
-                continue
-            enabled = active.modality_is_confirmed and required.issubset(active_ids)
-            if action == "waveforms":
-                enabled = enabled and self._has_compatible_detector_events(1)
-            elif action == "isi":
-                enabled = enabled and self._has_compatible_detector_events(2)
-            button.setEnabled(enabled)
-            if enabled:
-                names = [
-                    ready_operations[item].definition.name
-                    for item in sorted(required)
-                ]
-                button.setToolTip(
-                    f"Active analysis target: confirmed {active.modality}. "
-                    f"Available operation(s): {', '.join(names)}."
-                )
-            else:
-                blockers = tuple(
-                    blocker
-                    for item in active.operations
-                    if item.definition.operation_id in required
-                    for blocker in self._operation_metadata_blockers(item)
-                )
-                event_requirement = (
-                    "Run detection on the selected channel first."
-                    if action == "waveforms"
-                    and active.modality_is_confirmed
-                    and required.issubset(active_ids)
-                    else "Run detection and obtain at least two events on the selected channel first."
-                    if action == "isi"
-                    and active.modality_is_confirmed
-                    and required.issubset(active_ids)
-                    else None
-                )
-                button.setToolTip(
-                    event_requirement
-                    or "; ".join(blockers)
-                    or active.confirmation_message
-                    or "No registered compatible operation for the active modality."
-                )
-
+        detector_ids = {NEGATIVE_DETECTOR_ID, SIGNED_PEAK_ID}
+        detector_available = (
+            active.modality_is_confirmed
+            and detector_ids.issubset(active_ids)
+        )
+        self.open_detection_controls_button.setEnabled(detector_available)
+        self.open_detection_controls_button.setToolTip(
+            "Configure and run a detector for the confirmed active signal."
+            if detector_available
+            else active.confirmation_message
+            or "Confirm a compatible continuous neural signal before spike detection."
+        )
         selected = self._selected_visualization_capability()
-        for action, representation in (
-            ("spectrogram", "spectrogram"),
-            ("envelope", "envelope"),
-        ):
-            button = self.analysis_launcher_buttons.get(action)
-            if button is None:
-                continue
-            enabled = representation in selected.display_representations
-            button.setEnabled(enabled)
-            button.setToolTip(
-                f"Selected visualization source: {selected.modality or 'unclassified'} "
-                f"({selected.metadata_status.value}). Configure an existing {representation} display."
-                if enabled
-                else "Select a configured audio source to use this display representation."
-            )
-
         self.add_signal_plot_button.setEnabled(
             self.active_dataset is not None
             and "trace" in selected.display_representations
@@ -2905,12 +2838,35 @@ class MainWindow(QMainWindow):
                 )
                 summary = source.prepared.exploration.summary
                 x_label, y_label = plot_axis_labels(summary)
+                metadata_lines = []
+                for label, key in (
+                    ("Signal type", "signal_kind"),
+                    ("Sampling rate", "sampling_rate_hz"),
+                    ("Units", "units"),
+                ):
+                    entry = summary.metadata[key]
+                    value = entry.value if entry.value is not None else "unknown"
+                    suffix = " Hz" if key == "sampling_rate_hz" and entry.value is not None else ""
+                    metadata_lines.append(
+                        f"{label}: {value}{suffix} [{entry.status.value}]"
+                    )
+                viewport_text = (
+                    f"Independent viewport: [{subplot.window.start}, "
+                    f"{subplot.window.stop}) samples"
+                )
                 plot_item.setToolTip(
                     0,
-                    f"Source: {source.label}\nChannel: {subplot.channel_index}\n"
-                    f"Representation: {subplot.representation}\n"
-                    f"X axis: {x_label}\nY axis: {y_label}\n"
-                    f"Independent viewport: [{subplot.window.start}, {subplot.window.stop}) samples",
+                    "\n".join(
+                        (
+                            f"Source: {source.label}",
+                            f"Channel: {subplot.channel_index}",
+                            f"Representation: {subplot.representation}",
+                            *metadata_lines,
+                            f"X axis: {x_label}",
+                            f"Y axis: {y_label}",
+                            viewport_text,
+                        )
+                    ),
                 )
                 plot_group.addChild(plot_item)
             plot_group.setExpanded(True)
@@ -4836,11 +4792,13 @@ class MainWindow(QMainWindow):
         entry = self.active_dataset.exploration.summary.metadata["sampling_rate_hz"]
         kind = self.active_dataset.exploration.summary.metadata["signal_kind"]
         units = self.active_dataset.exploration.summary.metadata["units"]
-        self.dataset_summary_label.setText(
+        summary_text = (
             f"{self.active_dataset.profile.dataset_path or self.active_dataset.profile.name} · "
             f"{kind.value or 'signal type unknown'} [{kind.status.value}] · "
             f"units {units.value or 'unknown'} [{units.status.value}]"
         )
+        self.dataset_summary_label.setText(summary_text)
+        self.dataset_summary_label.setToolTip(summary_text)
         if entry.status is MetadataStatus.CONFIRMED and entry.value is not None:
             self.sampling_rate_status_label.setText(
                 f"Sampling rate: {float(entry.value):g} Hz [confirmed]"
@@ -5558,9 +5516,9 @@ class MainWindow(QMainWindow):
         if len(selected_channels) > 1 and not visible_subplots:
             self.figure.supylabel(active_y_label)
         figure_width = max(4.0, self.canvas.width() / self.figure.dpi)
-        self.figure.set_size_inches(figure_width, max(3.2, len(axes) * 1.15), forward=True)
-        self.canvas.setMinimumHeight(max(300, len(axes) * 155))
-        self.figure.subplots_adjust(left=0.12, right=0.99, top=0.97, bottom=0.105, hspace=0.4)
+        self.figure.set_size_inches(figure_width, max(3.2, len(axes) * 1.45), forward=True)
+        self.canvas.setMinimumHeight(max(300, len(axes) * 165))
+        self.figure.subplots_adjust(left=0.12, right=0.99, top=0.97, bottom=0.105, hspace=0.55)
         apply_figure_appearance(self.figure, self._appearance_theme)
         self.navigation_toolbar.update()
         self._refresh_detection_artists()
@@ -5611,7 +5569,8 @@ class MainWindow(QMainWindow):
             left = start / rate if rate else start
             right = stop / rate if rate else stop
             axis.set_xlim(left, right)
-            axis.set_title(title, loc="left", fontsize=8, pad=1)
+            axis_title = axis.set_title(title, loc="left", fontsize=8, pad=3)
+            axis_title.set_wrap(True)
             axis.set_xlabel(x_label)
             return
 
@@ -5626,7 +5585,8 @@ class MainWindow(QMainWindow):
                 ha="center", va="center", transform=axis.transAxes,
             )
             axis.set_xlim(start / rate if rate else start, stop / rate if rate else stop)
-            axis.set_title(title, loc="left", fontsize=8, pad=1)
+            axis_title = axis.set_title(title, loc="left", fontsize=8, pad=3)
+            axis_title.set_wrap(True)
             return
         if isinstance(transformed, SpectrogramResult):
             axis.pcolormesh(
@@ -5650,7 +5610,13 @@ class MainWindow(QMainWindow):
             )
             axis.set_ylabel("Frequency (Hz)")
             axis.set_xlabel("Time from source sample 0 (s)")
-            axis.set_title(f"{title} · {quantity} ({scale})", loc="left", fontsize=8, pad=1)
+            axis_title = axis.set_title(
+                f"{title} · {quantity} ({scale})",
+                loc="left",
+                fontsize=8,
+                pad=3,
+            )
+            axis_title.set_wrap(True)
             axis.text(
                 0.995, 0.98,
                 "Color: 20 log10 magnitude" if transformed.scale == "logarithmic" and transformed.quantity == "magnitude"
@@ -5670,7 +5636,13 @@ class MainWindow(QMainWindow):
         axis.plot(x_values, transformed.values, linewidth=0.8, color="tab:blue")
         axis.set_ylabel(f"{transformed.method.title()} envelope ({unit_text})")
         axis.set_xlabel("Time from source sample 0 (s)" if rate else "Source sample index")
-        axis.set_title(f"{title} · calculated {transformed.method} envelope", loc="left", fontsize=8, pad=1)
+        axis_title = axis.set_title(
+            f"{title} · calculated {transformed.method} envelope",
+            loc="left",
+            fontsize=8,
+            pad=3,
+        )
+        axis_title.set_wrap(True)
         axis.set_xlim(start / rate if rate else start, stop / rate if rate else stop)
 
     def _subplot_transform(

@@ -267,6 +267,14 @@ def test_official_synthetic_demo_renders_neural_audio_mua_and_lfp_together(app):
         axis.get_title(loc="left").find("filtered_audio_data") >= 0
         for axis in window.figure.axes[:3]
     )
+    assert all(axis._left_title.get_wrap() for axis in window.figure.axes[:3])
+    assert window.figure.subplotpars.hspace >= 0.55
+    assert window.dataset_explorer.textElideMode() == Qt.ElideMiddle
+    audio_source = window.signal_sources.find_mat_variable(path, "filtered_audio_data")
+    assert audio_source is not None
+    audio_plot = _subplot_item(window, audio_source.source_id)
+    assert "Signal type: audio" in audio_plot.toolTip(0)
+    assert "Sampling rate: 30000.0 Hz [confirmed]" in audio_plot.toolTip(0)
     assert [axis.get_xlim() for axis in window.figure.axes] == [
         (0.0, 6.0), (0.0, 6.0), (0.0, 6.0),
         (0.0, 6.0), (0.0, 6.0), (0.0, 6.0)
@@ -298,15 +306,17 @@ def test_audio_plot_dialog_exposes_independent_representations_and_explicit_orde
     window.close()
 
 
-def test_compact_analysis_launchers_require_a_confirmed_compatible_target(app, tmp_path):
+def test_contextual_analysis_navigation_requires_confirmed_compatible_target(app, tmp_path):
     window = MainWindow()
     assert not window.mua_parameters_group.isChecked()
-    assert set(window.analysis_launcher_buttons) == {
-        "detections", "waveforms", "isi", "mua", "spectrogram", "envelope"
-    }
+    assert not hasattr(window, "analysis_launcher_toolbar")
+    assert not hasattr(window, "analysis_launcher_buttons")
     assert not hasattr(window, "sidebar_tabs")
-    for name in ("detections", "waveforms", "isi", "mua"):
-        assert not window.analysis_launcher_buttons[name].isEnabled()
+    assert [
+        window.workspace_tabs.tabText(index)
+        for index in range(window.workspace_tabs.count())
+    ] == ["Signal & detections", "Waveforms", "ISIs", "MUAtrace", "Pipelines", "Literature"]
+    assert not window.open_detection_controls_button.isEnabled()
 
     path = tmp_path / "launcher_neural.mat"
     savemat(path, {"neural": np.arange(1_000, dtype=np.float64)})
@@ -315,13 +325,13 @@ def test_compact_analysis_launchers_require_a_confirmed_compatible_target(app, t
     )[0]
     window._ensure_quick_session = lambda: None
     window._commit_dataset(_configured_dataset(path, setup))
-    assert not window.analysis_launcher_buttons["waveforms"].isEnabled()
-    assert not window.analysis_launcher_buttons["isi"].isEnabled()
-    assert window.analysis_launcher_buttons["mua"].isEnabled()
+    assert window.dataset_summary_label.toolTip() == window.dataset_summary_label.text()
+    assert window.open_detection_controls_button.isEnabled()
     window._open_analysis_launcher("mua")
     assert window.workspace_tabs.tabText(window.workspace_tabs.currentIndex()) == "MUAtrace"
     assert window.mua_parameters_group.isChecked()
-    window._open_analysis_launcher("detections")
+    window.workspace_tabs.setCurrentIndex(0)
+    window.open_detection_controls_button.click()
     assert window.workspace_tabs.tabText(window.workspace_tabs.currentIndex()) == "Signal & detections"
     assert not window.detector_settings_dialog.isModal()
     assert window.detector_settings_dialog.findChild(QScrollArea) is not None
@@ -364,17 +374,14 @@ def test_capability_controls_distinguish_active_analysis_and_selected_display_so
 
     # The analysis target remains neural while the explorer selection controls
     # which display representations can be added.
-    assert window.analysis_launcher_buttons["detections"].isEnabled()
-    assert not window.analysis_launcher_buttons["spectrogram"].isEnabled()
+    assert window.open_detection_controls_button.isEnabled()
+    assert not hasattr(window, "analysis_launcher_toolbar")
     window.dataset_explorer.setCurrentItem(_variable_item(window, "audio"))
-    assert window.analysis_launcher_buttons["detections"].isEnabled()
-    assert window.analysis_launcher_buttons["spectrogram"].isEnabled()
-    assert window.analysis_launcher_buttons["envelope"].isEnabled()
+    assert window.open_detection_controls_button.isEnabled()
     assert window.add_signal_plot_button.isEnabled()
 
     window.dataset_explorer.setCurrentItem(_variable_item(window, "lfp"))
-    assert window.analysis_launcher_buttons["detections"].isEnabled()
-    assert not window.analysis_launcher_buttons["spectrogram"].isEnabled()
+    assert window.open_detection_controls_button.isEnabled()
     assert window.signal_capability_label.text().startswith(
         "Selected display source: lfp (confirmed)"
     )
@@ -382,7 +389,7 @@ def test_capability_controls_distinguish_active_analysis_and_selected_display_so
     window.close()
 
 
-def test_inferred_modality_does_not_enable_scientific_analysis_launchers(app, tmp_path):
+def test_inferred_modality_keeps_detection_controls_disabled(app, tmp_path):
     path = tmp_path / "inferred_neural.mat"
     savemat(path, {"neural": np.arange(1_000, dtype=np.float64)})
     setup = _variable_setups(
@@ -393,8 +400,7 @@ def test_inferred_modality_does_not_enable_scientific_analysis_launchers(app, tm
     window = MainWindow()
     window._ensure_quick_session = lambda: None
     window._commit_dataset(_configured_dataset(path, inferred_setup))
-    assert not window.analysis_launcher_buttons["detections"].isEnabled()
-    assert not window.analysis_launcher_buttons["mua"].isEnabled()
+    assert not window.open_detection_controls_button.isEnabled()
     assert "inferred" in window.signal_capability_label.text()
     window.close()
 
