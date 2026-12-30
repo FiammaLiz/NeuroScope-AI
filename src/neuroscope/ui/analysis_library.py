@@ -55,6 +55,7 @@ CATEGORY_ORDER = (
     "Multimodal scientific exploration",
     "Acoustic and behavioral analysis",
     "Electrophysiology",
+    "Signal processing",
     "Sorted neural units",
     "Epoch collections and event-based analysis",
     "Time-series relationships",
@@ -388,8 +389,9 @@ class AnalysisLibraryDialog(QDialog):
 
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Browse implemented tools and future research directions. Available tools "
-            "use existing NeuroScope workflows; planned entries are informational only."
+            "Browse implemented tools and future research directions. Available marks "
+            "implementation status; source compatibility and metadata prerequisites are "
+            "checked when a workflow opens. Planned entries are informational only."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -412,7 +414,9 @@ class AnalysisLibraryDialog(QDialog):
         content = QHBoxLayout()
         self.tree = QTreeWidget(self)
         self.tree.setObjectName("analysisLibraryTree")
-        self.tree.setHeaderLabels(("Analysis / category", "Status", "Compatible data"))
+        self.tree.setHeaderLabels(
+            ("Analysis / category", "Implementation status", "Compatible data")
+        )
         self.tree.setColumnWidth(0, 260)
         self.tree.setColumnWidth(1, 120)
         self.tree.currentItemChanged.connect(self._show_selection)

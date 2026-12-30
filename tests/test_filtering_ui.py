@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -6,6 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from matplotlib.figure import Figure
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from neuroscope.analysis.contracts import (
@@ -19,11 +21,17 @@ from neuroscope.analysis.filtering import (
     SignalFilterParameters,
 )
 from neuroscope.data_access import DatasetStore
-from neuroscope.dataset_loading import PreparedDataset
+from neuroscope.dataset_loading import PreparedDataset, prepare_dataset
 from neuroscope.domain import DatasetMetadata, DatasetProfile
 from neuroscope.exploration import DatasetExploration, MetadataStatus, SampleWindow
+from neuroscope.mat_setup import (
+    VariableSetup,
+    apply_variable_setup,
+    discover_mat_variables,
+)
 from neuroscope.memory.project_store import ProjectStore
 from neuroscope.signal_sources import SignalSourceRegistry, SignalSubplot
+from neuroscope.ui.analysis_library import LibraryStatus
 from neuroscope.ui.filter_dialog import FilterConfigurationDialog
 from neuroscope.ui.main_window import MainWindow
 
@@ -184,6 +192,113 @@ def test_filtering_is_registered_in_analysis_library_and_not_listed_as_future(ap
     assert len(matching) == 1
     assert matching[0].entry_id == OPERATION_ID
     assert matching[0].status.value == "Available"
+    window.close()
+
+
+def test_production_library_opens_and_runs_filter_on_official_demo(app, tmp_path, monkeypatch):
+    """Exercise MainWindow startup, the actual library action, and a real demo source."""
+    repository = Path(__file__).resolve().parents[1]
+    demo_path = repository / "examples" / "synthetic_neural_recording" / "demo_recording.mat"
+    neural = next(
+        item for item in discover_mat_variables(demo_path)
+        if item.name == "channel_neural_data"
+    )
+    setup = VariableSetup(
+        neural,
+        signal_kind="raw_voltage",
+        sampling_rate_hz=30_000.0,
+        channel_axis=0,
+        units="uV",
+        confirmed=True,
+    )
+    prepared = prepare_dataset(
+        demo_path,
+        variable_name=neural.name,
+        confirm_channel_axis=lambda _shape: 0,
+    )
+    assert prepared is not None
+    prepared = apply_variable_setup(prepared, setup)
+
+    window = MainWindow()
+    window._activate_project_store(ProjectStore(tmp_path / "project"))
+    window._commit_dataset(prepared)
+
+    assert window.operation_registry.get(OPERATION_ID).operation_id == OPERATION_ID
+    window.analysis_library_button.click()
+    library = window.analysis_library_dialog
+    assert library is not None and library.isVisible()
+    category = next(
+        library.tree.topLevelItem(index)
+        for index in range(library.tree.topLevelItemCount())
+        if library.tree.topLevelItem(index).text(0) == "Signal processing"
+    )
+    filtering_item = next(
+        category.child(index)
+        for index in range(category.childCount())
+        if category.child(index).data(0, Qt.UserRole) == OPERATION_ID
+    )
+    assert filtering_item.text(0) == "Explicit digital filter"
+    assert filtering_item.text(1) == LibraryStatus.AVAILABLE.value
+    library.tree.setCurrentItem(filtering_item)
+    details = library.details.toPlainText()
+    assert "signal_kind (confirmed required)" in details
+    assert "sampling_rate_hz (confirmed required)" in details
+
+    library.status_filter.setCurrentIndex(
+        library.status_filter.findData(LibraryStatus.AVAILABLE.value)
+    )
+    filtering_item = next(
+        library.tree.topLevelItem(category_index).child(child_index)
+        for category_index in range(library.tree.topLevelItemCount())
+        for child_index in range(library.tree.topLevelItem(category_index).childCount())
+        if library.tree.topLevelItem(category_index).child(child_index).data(0, Qt.UserRole)
+        == OPERATION_ID
+    )
+    library.tree.setCurrentItem(filtering_item)
+
+    opened_dialogs = []
+    original_exec = FilterConfigurationDialog.exec
+
+    def run_actual_filter_dialog(dialog):
+        opened_dialogs.append(dialog)
+        assert dialog.source.prepared.profile.dataset_path == neural.name
+        assert dialog.sampling_rate_hz == 30_000.0
+        assert dialog.channel_list.count() == 16
+        assert dialog.channel_list.item(0).data(Qt.UserRole) == 0
+
+        def configure_and_run():
+            dialog.filter_type_box.setCurrentIndex(
+                dialog.filter_type_box.findData("lowpass")
+            )
+            dialog.cutoff_edit.setText("4000")
+            dialog.order_edit.setText("2")
+            dialog.mode_box.setCurrentIndex(dialog.mode_box.findData("causal"))
+            dialog.run_button.click()
+
+        QTimer.singleShot(0, configure_and_run)
+        return original_exec(dialog)
+
+    monkeypatch.setattr(FilterConfigurationDialog, "exec", run_actual_filter_dialog)
+    library.open_button.click()
+    assert len(opened_dialogs) == 1
+    assert opened_dialogs[0].selected_channels() == (0,)
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if window._worker_thread is None and not window._execution_in_flight:
+            break
+        time.sleep(0.005)
+    app.processEvents()
+    assert window._worker_thread is None
+    record = next(
+        item for item in window._execution_records if item.operation_id == OPERATION_ID
+    )
+    assert record.status.value == "succeeded"
+    derived = window.signal_sources.get(record.output.derived_dataset_id)
+    assert derived.sample_origin == record.output.sample_interval.start
+    assert derived.channel_count == 1
+    assert any(item.source_id == derived.source_id for item in window.signal_subplots)
     window.close()
 
 

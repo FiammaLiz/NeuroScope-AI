@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
+from neuroscope.analysis.filtering import register_signal_filter
 from neuroscope.analysis.isi_operation import register_isi_analysis
 from neuroscope.analysis.mua_average_operation import register_mua_average
 from neuroscope.analysis.mua_operation import register_calc_mua
@@ -41,6 +42,7 @@ def _registries():
         register_isi_analysis,
         register_calc_mua,
         register_mua_average,
+        register_signal_filter,
     ):
         register(operations)
     capabilities = SignalCapabilityRegistry(operations.list_operations())
@@ -118,6 +120,7 @@ def test_planned_entries_are_informational_and_have_no_execution_route(app):
         "Multimodal scientific exploration",
         "Acoustic and behavioral analysis",
         "Electrophysiology",
+        "Signal processing",
         "Sorted neural units",
         "Epoch collections and event-based analysis",
         "Time-series relationships",
