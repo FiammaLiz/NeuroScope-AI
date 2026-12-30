@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from scipy.io import savemat
 
 from neuroscope.dataset_loading import prepare_dataset
-from neuroscope.exploration import SampleWindow
+from neuroscope.exploration import MetadataStatus, SampleWindow
 from neuroscope.mat_setup import (
     MatVariable,
     VariableSetup,
@@ -97,6 +97,56 @@ def test_wizard_requires_orientation_and_keeps_suggestions_unconfirmed(
     )
     assert configured.exploration.summary.metadata["units"].status.value == "confirmed"
     configured.close()
+    wizard.close()
+
+
+def test_explicitly_entered_wizard_fields_confirm_individually(app, tmp_path):
+    path = tmp_path / "explicit.mat"
+    savemat(path, {"neural_signal": np.zeros((2, 20))})
+    variable = discover_mat_variables(path)[0]
+    wizard = DatasetSetupWizard((variable,))
+    wizard.table.cellWidget(0, 6).setCurrentIndex(1)
+    kind = wizard.table.cellWidget(0, 4)
+    kind.setCurrentIndex(kind.findData("lfp"))
+    kind.setCurrentIndex(kind.findData("raw_voltage"))
+    wizard.table.cellWidget(0, 5).setText("30000")
+    wizard.accept()
+    setup = wizard.configurations[0]
+    assert not wizard.confirmations[0].isChecked()
+    assert setup.status_for("signal_kind") is MetadataStatus.CONFIRMED
+    assert setup.status_for("sampling_rate_hz") is MetadataStatus.CONFIRMED
+    assert setup.status_for("units") is MetadataStatus.UNKNOWN
+
+    prepared = prepare_dataset(
+        path, variable_name=variable.name, confirm_channel_axis=lambda _shape: 0
+    )
+    configured = apply_variable_setup(prepared, setup)
+    summary = configured.exploration.summary.metadata
+    assert summary["signal_kind"].status is MetadataStatus.CONFIRMED
+    assert summary["sampling_rate_hz"].status is MetadataStatus.CONFIRMED
+    assert summary["units"].status is MetadataStatus.UNKNOWN
+    assert configured.profile.metadata_provenance["sampling_rate_hz"] == (
+        "researcher-entered or confirmed in Dataset Setup Wizard"
+    )
+    configured.close()
+    wizard.close()
+
+
+def test_unreviewed_imported_metadata_retains_origin_and_inferred_status(app):
+    variable = MatVariable(
+        "imported_neural",
+        (2, 10),
+        "MATLAB double",
+        {"signal_kind": "raw_voltage", "sampling_rate_hz": 20000, "units": "uV"},
+    )
+    wizard = DatasetSetupWizard((variable,))
+    wizard.table.cellWidget(0, 6).setCurrentIndex(1)
+    wizard.accept()
+    setup = wizard.configurations[0]
+    assert setup.status_for("signal_kind") is MetadataStatus.INFERRED
+    assert setup.status_for("sampling_rate_hz") is MetadataStatus.INFERRED
+    assert setup.provenance_for("signal_kind") == "imported from MATLAB variable metadata"
+    assert setup.provenance_for("sampling_rate_hz") == "imported from MATLAB variable metadata"
     wizard.close()
 
 
@@ -313,7 +363,7 @@ def test_dataset_explorer_groups_variables_and_opens_selection_directly(app, tmp
     tooltip = item.toolTip(0)
     window.dataset_explorer.itemDoubleClicked.emit(item, 0)
     assert opened == [(path, "filtered_audio_data")]
-    assert "Sampling rate: 44100 Hz (confirmed)" in tooltip
+    assert "Sampling rate: 44100 Hz [confirmed;" in tooltip
     window.close()
 
 

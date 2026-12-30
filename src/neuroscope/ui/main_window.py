@@ -17,7 +17,6 @@ from matplotlib.figure import Figure
 from PySide6.QtCore import (
     QObject,
     QSettings,
-    QSize,
     Qt,
     QThread,
     QTimer,
@@ -49,7 +48,6 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListView,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -185,6 +183,7 @@ from ..mat_setup import (
     VariableSetup,
     apply_variable_setup,
     discover_mat_variables,
+    variable_setup_from_profile,
 )
 from ..memory.project_store import ProjectStore
 from ..mua_artifacts import MUAArtifactStore
@@ -216,6 +215,7 @@ from .appearance import (
     light_export_style,
 )
 from .audio_plot_dialog import AudioPlotChoice, AudioPlotDialog
+from .channel_selection import ChannelSelectionWidget
 from .context_help import ContextHelpButton
 from .dataset_setup import DatasetSetupWizard
 from .filter_dialog import FilterConfigurationDialog
@@ -1133,33 +1133,17 @@ class MainWindow(QMainWindow):
             "Capabilities follow configured signal-kind metadata and its confidence state."
         )
         left_layout.addWidget(self.signal_capability_label)
-        left_layout.addWidget(QLabel("Displayed channels (0-based original indices)"))
-        self.display_channel_list = QListWidget()
-        self.display_channel_list.setVisible(False)
-        self.display_channel_list.setViewMode(QListView.IconMode)
-        self.display_channel_list.setFlow(QListView.LeftToRight)
-        self.display_channel_list.setWrapping(True)
-        self.display_channel_list.setGridSize(QSize(112, 28))
-        self.display_channel_list.setResizeMode(QListView.Adjust)
-        self.display_channel_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.display_channel_list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.display_channel_list.setMaximumHeight(92)
+        self.display_channel_selection = ChannelSelectionWidget(
+            1,
+            title="Displayed channels (0-based original indices)",
+            parent=self,
+        )
+        self.display_channel_selection.setVisible(False)
+        self.display_channel_list = self.display_channel_selection.list_widget
         self.display_channel_list.itemChanged.connect(self._on_display_channels_changed)
-        left_layout.addWidget(self.display_channel_list)
-        display_actions = QHBoxLayout()
-        self.select_all_channels_button = QPushButton("Select all")
-        self.select_all_channels_button.setVisible(False)
-        self.select_all_channels_button.clicked.connect(
-            lambda: self._set_all_display_channels(True)
-        )
-        self.clear_channels_button = QPushButton("Clear")
-        self.clear_channels_button.setVisible(False)
-        self.clear_channels_button.clicked.connect(
-            lambda: self._set_all_display_channels(False)
-        )
-        display_actions.addWidget(self.select_all_channels_button)
-        display_actions.addWidget(self.clear_channels_button)
-        left_layout.addLayout(display_actions)
+        left_layout.addWidget(self.display_channel_selection)
+        self.select_all_channels_button = self.display_channel_selection.select_all_button
+        self.clear_channels_button = self.display_channel_selection.clear_button
 
         self.detector_controls_page = QWidget()
         self.detector_controls_layout = QVBoxLayout(self.detector_controls_page)
@@ -2460,15 +2444,8 @@ class MainWindow(QMainWindow):
             source = self._source_for_filter_configuration()
             if self.store is None:
                 self._ensure_quick_session()
-            kind = source.profile.metadata.signal_kind
-            if kind is None or kind.casefold() in {
-                "spike_times", "event_ids", "events", "timestamps", "event_timestamps"
-            }:
-                raise ValueError(
-                    "Filtering requires a confirmed continuous signal type; discrete event data are unsupported."
-                )
             selected = ()
-            interval = SampleWindow(0, source.sample_count)
+            interval = None
             if self.active_registration is not None and source.source_id == self.active_registration.dataset.dataset_id:
                 channel = self.channel_box.currentData()
                 if channel is not None:
@@ -2481,6 +2458,9 @@ class MainWindow(QMainWindow):
                 source,
                 default_channels=selected,
                 default_interval=interval,
+                metadata_update=lambda field, value: self._update_filter_source_metadata(
+                    source, field, value
+                ),
                 parent=self,
             )
             if dialog.exec() != QDialog.Accepted:
@@ -2493,6 +2473,65 @@ class MainWindow(QMainWindow):
             )
         except (StopIteration, OSError, TypeError, ValueError, SignalSourceError) as exc:
             QMessageBox.warning(self, "Filter unavailable", str(exc))
+
+    def _update_filter_source_metadata(
+        self, source: SignalSource, field: str, value: object
+    ) -> None:
+        """Persist one explicit metadata confirmation without rewriting prior results."""
+        if field not in {"signal_kind", "sampling_rate_hz"}:
+            raise ValueError(f"{field!r} is not a filter prerequisite.")
+        if field == "sampling_rate_hz":
+            if isinstance(value, bool):
+                raise TypeError("Sampling rate must be a numeric value, not bool.")
+            try:
+                normalized: object = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Enter a finite sampling rate greater than zero Hz.") from exc
+            if not math.isfinite(normalized) or normalized <= 0:
+                raise ValueError("Enter a finite sampling rate greater than zero Hz.")
+        else:
+            normalized = str(value).strip()
+            if not normalized:
+                raise ValueError("Select or enter a signal type before confirming it.")
+
+        current = source.profile
+        metadata = current.metadata.model_copy(update={field: normalized})
+        confirmed = list(dict.fromkeys([*current.confirmed_fields, field]))
+        inferred = [name for name in current.inferred_fields if name != field]
+        unknown = [name for name in current.unknown_fields if name != field]
+        provenance = dict(current.metadata_provenance)
+        provenance[field] = "researcher-entered or explicitly confirmed in filter configuration"
+        profile = current.model_copy(
+            update={
+                "metadata": metadata,
+                "confirmed_fields": confirmed,
+                "inferred_fields": inferred,
+                "unknown_fields": unknown,
+                "metadata_provenance": provenance,
+            }
+        )
+        source.prepared.exploration.update_profile(profile)
+        if self.active_dataset is not None and self.active_dataset.profile.dataset_id == source.source_id:
+            self.active_dataset = replace(source.prepared, profile=profile)
+        if source.profile.dataset_path:
+            matching = next(
+                (item for item in self._mat_setups if item.variable.name == source.profile.dataset_path),
+                None,
+            )
+            if matching is not None:
+                updated_setup = variable_setup_from_profile(matching.variable, profile)
+                self._mat_setups = tuple(
+                    updated_setup if item.variable.name == matching.variable.name else item
+                    for item in self._mat_setups
+                )
+        if self.store is not None:
+            self.store.save_profile(profile)
+            self._mark_quick_session_dirty()
+        if self.active_dataset is not None and self.active_dataset.profile.dataset_id == source.source_id:
+            self._invalidate_metadata_views()
+        else:
+            self._refresh_dataset_explorer()
+            self._update_signal_capability_controls()
 
     def _execute_signal_filter(
         self,
@@ -2521,6 +2560,7 @@ class MainWindow(QMainWindow):
                     name=name,
                     value=summary.metadata[name].value,
                     status=summary.metadata[name].status,
+                    provenance=source.profile.metadata_provenance.get(name),
                 )
                 for name in ("signal_kind", "sampling_rate_hz", "units", "filtering_description")
             )
@@ -2597,6 +2637,7 @@ class MainWindow(QMainWindow):
                 confirmed_fields=confirmed,
                 inferred_fields=inferred,
                 unknown_fields=unknown,
+                metadata_provenance=dict(output.metadata_provenance),
             )
             prepared = PreparedDataset(
                 path=data_path,
@@ -2891,11 +2932,7 @@ class MainWindow(QMainWindow):
             )
             if setup is not None:
                 status = (
-                    MetadataStatus.CONFIRMED
-                    if setup.signal_kind is not None and setup.confirmed
-                    else MetadataStatus.INFERRED
-                    if setup.signal_kind is not None
-                    else MetadataStatus.UNKNOWN
+                    setup.status_for("signal_kind")
                 )
                 return self.signal_capability_registry.for_metadata(
                     setup.signal_kind, status
@@ -2998,11 +3035,19 @@ class MainWindow(QMainWindow):
                     child.setData(0, Qt.UserRole, name)
                     child.setData(0, Qt.UserRole + 1, "variable")
                     details = [f"Shape: {setup.variable.shape}", f"Type: {setup.variable.dtype}"]
-                    details.append(f"Signal type: {setup.signal_kind or 'unknown'} ({'confirmed' if setup.confirmed else 'inferred'})")
-                    details.append(
-                        f"Sampling rate: {setup.sampling_rate_hz:g} Hz ({'confirmed' if setup.confirmed else 'inferred'})"
-                        if setup.sampling_rate_hz is not None else "Sampling rate: unknown"
-                    )
+                    for field, label, suffix in (
+                        ("signal_kind", "Signal type", ""),
+                        ("sampling_rate_hz", "Sampling rate", " Hz"),
+                        ("units", "Units", ""),
+                        ("filtering_description", "Filtering", ""),
+                    ):
+                        value = getattr(setup, field)
+                        status = setup.status_for(field)
+                        origin = setup.provenance_for(field)
+                        details.append(
+                            f"{label}: {value if value is not None else 'unknown'}{suffix} "
+                            f"[{status.value}; {origin}]"
+                        )
                     details.append(
                         f"Channel axis: {setup.channel_axis}"
                         if setup.channel_axis is not None else "Single channel"
@@ -3387,10 +3432,20 @@ class MainWindow(QMainWindow):
             ) and profile.metadata.channel_axis == setup.channel_axis
             populated = [field for field, value in configured_values.items() if value is not None]
             confirmation_matches = all(
-                (field in profile.confirmed_fields) == bool(setup.confirmed)
+                (
+                    (field in profile.confirmed_fields)
+                    == (setup.status_for(field) is MetadataStatus.CONFIRMED)
+                    and (field in profile.inferred_fields)
+                    == (setup.status_for(field) is MetadataStatus.INFERRED)
+                )
                 for field in populated
             )
-            if fields_match and confirmation_matches:
+            provenance_matches = all(
+                field not in (setup.metadata_provenance or {})
+                or profile.metadata_provenance.get(field) == setup.provenance_for(field)
+                for field in populated
+            )
+            if fields_match and confirmation_matches and provenance_matches:
                 return existing
         if self._mat_setup_signature is not None:
             stat = path.stat()
@@ -3462,21 +3517,7 @@ class MainWindow(QMainWindow):
         try:
             saved = self._saved_mat_profiles(self._mat_setup_path).get(name)
             if saved is not None:
-                metadata = saved.metadata
-                populated = [field for field in (
-                    "signal_kind", "sampling_rate_hz", "units", "filtering_description"
-                ) if getattr(metadata, field) is not None]
-                setup = replace(
-                    setup,
-                    signal_kind=metadata.signal_kind,
-                    sampling_rate_hz=metadata.sampling_rate_hz,
-                    channel_axis=metadata.channel_axis,
-                    units=metadata.units,
-                    filtering_description=metadata.filtering_description,
-                    confirmed=bool(populated) and all(
-                        field in saved.confirmed_fields for field in populated
-                    ),
-                )
+                setup = variable_setup_from_profile(setup.variable, saved)
             self._open_mat_setup(self._mat_setup_path, setup)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Could not open configured variable", str(exc))
@@ -4861,15 +4902,7 @@ class MainWindow(QMainWindow):
             setup = next(item for item in self._mat_setups if item.variable.name == name)
             saved = self._saved_mat_profiles(self._mat_setup_path).get(name)
             if saved is not None:
-                meta = saved.metadata
-                populated = [field for field in ("signal_kind", "sampling_rate_hz", "units", "filtering_description")
-                             if getattr(meta, field) is not None]
-                setup = replace(
-                    setup, signal_kind=meta.signal_kind, sampling_rate_hz=meta.sampling_rate_hz,
-                    channel_axis=meta.channel_axis, units=meta.units,
-                    filtering_description=meta.filtering_description,
-                    confirmed=bool(populated) and all(field in saved.confirmed_fields for field in populated),
-                )
+                setup = variable_setup_from_profile(setup.variable, saved)
             self._open_mat_setup(self._mat_setup_path, setup)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Could not load dataset", str(exc))
@@ -4962,12 +4995,15 @@ class MainWindow(QMainWindow):
         confirmed = list(dict.fromkeys([*prepared.profile.confirmed_fields, "signal_kind"]))
         inferred = [name for name in prepared.profile.inferred_fields if name != "signal_kind"]
         unknown = [name for name in prepared.profile.unknown_fields if name != "signal_kind"]
+        provenance = dict(prepared.profile.metadata_provenance)
+        provenance["signal_kind"] = "researcher-confirmed in dataset setup prompt"
         profile = prepared.profile.model_copy(
             update={
                 "metadata": metadata,
                 "confirmed_fields": confirmed,
                 "inferred_fields": inferred,
                 "unknown_fields": unknown,
+                "metadata_provenance": provenance,
             }
         )
         exploration = DatasetExploration(prepared.array, profile)
@@ -5061,12 +5097,15 @@ class MainWindow(QMainWindow):
         confirmed = list(dict.fromkeys([*current.confirmed_fields, "sampling_rate_hz"]))
         inferred = [name for name in current.inferred_fields if name != "sampling_rate_hz"]
         unknown = [name for name in current.unknown_fields if name != "sampling_rate_hz"]
+        provenance = dict(current.metadata_provenance)
+        provenance["sampling_rate_hz"] = "researcher-entered in dataset sampling-rate control"
         profile = current.model_copy(
             update={
                 "metadata": metadata,
                 "confirmed_fields": confirmed,
                 "inferred_fields": inferred,
                 "unknown_fields": unknown,
+                "metadata_provenance": provenance,
             }
         )
         self.active_dataset.exploration.update_profile(profile)
@@ -5269,9 +5308,7 @@ class MainWindow(QMainWindow):
             self.display_channel_list.addItem(item)
         self.display_channel_list.blockSignals(False)
         show_channel_controls = summary.channel_axis is not None
-        self.display_channel_list.setVisible(show_channel_controls)
-        self.select_all_channels_button.setVisible(show_channel_controls)
-        self.clear_channels_button.setVisible(show_channel_controls)
+        self.display_channel_selection.setVisible(show_channel_controls)
         self.channel_box.blockSignals(True)
         self.channel_box.clear()
         for label, index in channel_items:
@@ -5778,7 +5815,12 @@ class MainWindow(QMainWindow):
             if subplot.representation == "imported_envelope":
                 title += " · imported envelope"
             axis.set_ylabel(y_label)
-            x_label = "Time from source sample 0 (s)" if rate else "Source sample index"
+            x_label = (
+                "Time from this source's sample 0 (s)"
+                if rate and subplot.representation == "imported_envelope"
+                else "Time from source sample 0 (s)" if rate
+                else "Source sample index"
+            )
             left_sample = start + source.sample_origin
             right_sample = stop + source.sample_origin
             left = left_sample / rate if rate else left_sample
@@ -7417,7 +7459,12 @@ class MainWindow(QMainWindow):
             raise ValueError("a dataset must be active before preparing an operation.")
         metadata = self.active_dataset.exploration.summary.metadata
         fields = tuple(
-            MetadataSnapshot(name=name, value=metadata[name].value, status=metadata[name].status)
+            MetadataSnapshot(
+                name=name,
+                value=metadata[name].value,
+                status=metadata[name].status,
+                provenance=self.active_dataset.profile.metadata_provenance.get(name),
+            )
             for name in ("sampling_rate_hz", "units")
         )
         return OperationContext(
@@ -7958,6 +8005,10 @@ class MainWindow(QMainWindow):
             "confirmed_fields": list(dict.fromkeys([*current.confirmed_fields, field])),
             "inferred_fields": [name for name in current.inferred_fields if name != field],
             "unknown_fields": [name for name in current.unknown_fields if name != field],
+            "metadata_provenance": {
+                **current.metadata_provenance,
+                field: "researcher-confirmed in the MUA signal-type prompt",
+            },
         })
         self.active_dataset.exploration.update_profile(profile)
         self.active_dataset = replace(self.active_dataset, profile=profile)

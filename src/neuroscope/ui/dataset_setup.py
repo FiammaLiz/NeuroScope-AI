@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..domain import DatasetProfile
+from ..exploration import MetadataStatus
 from ..mat_setup import SIGNAL_TYPES, MatVariable, VariableSetup, suggested_kind
 from .context_help import ContextHelpButton
 
@@ -32,6 +33,7 @@ class DatasetSetupWizard(QDialog):
         profiles = profiles or {}
         self.profiles = profiles
         self.configurations: tuple[VariableSetup, ...] = ()
+        self.edited_fields: list[set[str]] = [set() for _ in variables]
         self.open_name: str | None = None
         layout = QVBoxLayout(self)
         layout.addWidget(
@@ -44,7 +46,9 @@ class DatasetSetupWizard(QDialog):
         guidance.addWidget(
             QLabel(
                 "Names may suggest a signal type. Confirm metadata only after checking "
-                "the recording documentation. Leave unknown rates and units blank."
+                "the recording documentation. Values you enter or explicitly select are "
+                "confirmed when accepted; untouched suggestions and imported values remain inferred. "
+                "Leave unknown rates and units blank."
             ),
             1,
         )
@@ -89,7 +93,7 @@ class DatasetSetupWizard(QDialog):
             5: "Sampling rate is never inferred. Leave blank when it is not established by recording documentation.",
             6: "For two-dimensional data, explicitly select the axis containing channels. One-dimensional data have no channel axis.",
             7: "Physical units are never assumed. Leave blank when unknown.",
-            8: "Confirmation applies only to populated metadata; blank values remain unknown.",
+            8: "Confirm all populated metadata on this variable; blank values remain unknown.",
             9: "Record filtering only when established by available documentation or researcher review.",
         }
         for column, explanation in header_help.items():
@@ -185,18 +189,38 @@ class DatasetSetupWizard(QDialog):
                 confirm.setChecked(bool(populated) and all(name in profile.confirmed_fields for name in populated))
             confirm.setEnabled(variable.supported)
             confirm.setToolTip(
-                "Confirm the entered signal type, rate and units for this variable."
+                "Confirm every populated field on this variable. Manually edited fields are already confirmed individually."
             )
             self.confirmations.append(confirm)
             self.table.setCellWidget(row, 8, confirm)
             filtering = QLineEdit(metadata.filtering_description or "" if metadata else "")
             filtering.setPlaceholderText("Unknown")
             self.table.setCellWidget(row, 9, filtering)
-            kind.currentTextChanged.connect(lambda _v, c=confirm: c.setChecked(False))
-            rate.textChanged.connect(lambda _v, c=confirm: c.setChecked(False))
-            units.textChanged.connect(lambda _v, c=confirm: c.setChecked(False))
-            filtering.textChanged.connect(lambda _v, c=confirm: c.setChecked(False))
-            axis.currentIndexChanged.connect(lambda _v, c=confirm: c.setChecked(False))
+            kind.currentTextChanged.connect(
+                lambda _v, r=row: self._mark_field_edited(r, "signal_kind")
+            )
+            kind.activated.connect(
+                lambda _v, r=row: self._mark_field_edited(r, "signal_kind")
+            )
+            rate.textChanged.connect(
+                lambda _v, r=row: self._mark_field_edited(r, "sampling_rate_hz")
+            )
+            units.textChanged.connect(
+                lambda _v, r=row: self._mark_field_edited(r, "units")
+            )
+            filtering.textChanged.connect(
+                lambda _v, r=row: self._mark_field_edited(r, "filtering_description")
+            )
+            axis.currentIndexChanged.connect(
+                lambda _v, c=confirm: c.setChecked(False)
+            )
+            for field, widget in (
+                ("signal_kind", kind),
+                ("sampling_rate_hz", rate),
+                ("units", units),
+                ("filtering_description", filtering),
+            ):
+                widget.setToolTip(self._field_help(variable, profile, field))
         self.table.resizeColumnsToContents()
         layout.addWidget(self.table, 1)
         row = QHBoxLayout()
@@ -210,6 +234,58 @@ class DatasetSetupWizard(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    @staticmethod
+    def _profile_field_status(profile: DatasetProfile, field: str) -> MetadataStatus:
+        value = getattr(profile.metadata, field)
+        if value is None or field in profile.unknown_fields:
+            return MetadataStatus.UNKNOWN
+        if field in profile.confirmed_fields:
+            return MetadataStatus.CONFIRMED
+        if field in profile.inferred_fields:
+            return MetadataStatus.INFERRED
+        return MetadataStatus.INFERRED
+
+    @staticmethod
+    def _field_help(variable: MatVariable, profile: DatasetProfile | None, field: str) -> str:
+        if profile is not None:
+            status = DatasetSetupWizard._profile_field_status(profile, field)
+            origin = profile.metadata_provenance.get(
+                field,
+                "stored project metadata; origin not recorded",
+            )
+            value = getattr(profile.metadata, field)
+            return f"Current value: {value!r} · {status.value} · {origin}"
+        value = variable.attributes.get(field)
+        if value is not None:
+            return f"Current value: {value!r} · inferred · imported from MATLAB variable metadata"
+        if field == "signal_kind" and suggested_kind(variable) is not None:
+            return f"Suggested value: {suggested_kind(variable)!r} · inferred from variable name"
+        return "Current value: unknown. A non-empty value entered and accepted here is researcher-confirmed."
+
+    def _mark_field_edited(self, row: int, field: str) -> None:
+        self.edited_fields[row].add(field)
+        self.confirmations[row].setChecked(False)
+
+    def _field_state(self, row: int, field: str, value):
+        if value is None:
+            return MetadataStatus.UNKNOWN, "unknown"
+        if self.confirmations[row].isChecked() or field in self.edited_fields[row]:
+            return MetadataStatus.CONFIRMED, "researcher-entered or confirmed in Dataset Setup Wizard"
+        variable = self.variables[row]
+        profile = self.profiles.get(variable.name)
+        if profile is not None and getattr(profile.metadata, field) == value:
+            return (
+                self._profile_field_status(profile, field),
+                profile.metadata_provenance.get(
+                    field, "stored project metadata; origin not recorded"
+                ),
+            )
+        if variable.attributes.get(field) is not None:
+            return MetadataStatus.INFERRED, "imported from MATLAB variable metadata"
+        if field == "signal_kind" and suggested_kind(variable) is not None:
+            return MetadataStatus.INFERRED, "suggested from MATLAB variable name"
+        return MetadataStatus.INFERRED, "inferred; source not recorded"
 
     def _confirm_all_selected(self) -> None:
         for row, item in enumerate(self.import_items):
@@ -255,15 +331,33 @@ class DatasetSetupWizard(QDialog):
                     raise ValueError(
                         f"Enter a valid sampling rate for {variable.name}."
                     ) from exc
+                values = {
+                    "signal_kind": signal_kind,
+                    "sampling_rate_hz": rate,
+                    "units": self.table.cellWidget(row, 7).text().strip() or None,
+                    "filtering_description": self.table.cellWidget(row, 9).text().strip() or None,
+                }
+                states = {
+                    field: self._field_state(row, field, value)
+                    for field, value in values.items()
+                }
+                statuses = {field: status for field, (status, _origin) in states.items()}
+                origins = {field: origin for field, (_status, origin) in states.items()}
+                populated = [field for field, value in values.items() if value is not None]
                 configs.append(
                     VariableSetup(
                         variable,
                         signal_kind,
                         rate,
                         self.table.cellWidget(row, 6).currentData(),
-                        self.table.cellWidget(row, 7).text().strip() or None,
-                        self.confirmations[row].isChecked(),
-                        self.table.cellWidget(row, 9).text().strip() or None,
+                        values["units"],
+                        bool(populated) and all(
+                            statuses[field] is MetadataStatus.CONFIRMED
+                            for field in populated
+                        ),
+                        values["filtering_description"],
+                        statuses,
+                        origins,
                     )
                 )
             if not configs or self.open_box.currentData() is None:

@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QListView
 from scipy.io import savemat
 
 from neuroscope.ui import main_window as main_window_module
@@ -603,7 +603,7 @@ def test_collapsible_panels_resize_and_context_controls_preserve_state(window, a
     assert window.operation_review_group.isHidden()
     assert window.profile_view.isHidden()
     assert window.display_channel_list.maximumHeight() <= 100
-    assert window.display_channel_list.viewMode() == main_window_module.QListView.IconMode
+    assert window.display_channel_list.viewMode() == QListView.IconMode
 
     window.chat_history.setPlainText("conversation retained")
     window.assistant_toggle_button.click()

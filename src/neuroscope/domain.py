@@ -29,6 +29,7 @@ class DatasetProfile(BaseModel):
     metadata: DatasetMetadata = Field(default_factory=DatasetMetadata)
     confirmed_fields: list[str] = Field(default_factory=list)
     inferred_fields: list[str] = Field(default_factory=list)
+    metadata_provenance: dict[str, str] = Field(default_factory=dict)
     unknown_fields: list[str] = Field(
         default_factory=lambda: [
             "sampling_rate_hz",

@@ -100,6 +100,7 @@ class MetadataSnapshot(OperationModel):
     name: str = Field(min_length=1)
     value: JsonValue = None
     status: MetadataStatus
+    provenance: str | None = None
 
 
 class SampleInterval(OperationModel):

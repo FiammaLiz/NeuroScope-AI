@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from neuroscope.analysis.contracts import (
@@ -21,17 +21,16 @@ from neuroscope.analysis.filtering import (
     SignalFilterParameters,
 )
 from neuroscope.data_access import DatasetStore
-from neuroscope.dataset_loading import PreparedDataset, prepare_dataset
+from neuroscope.dataset_loading import PreparedDataset
 from neuroscope.domain import DatasetMetadata, DatasetProfile
 from neuroscope.exploration import DatasetExploration, MetadataStatus, SampleWindow
 from neuroscope.mat_setup import (
-    VariableSetup,
-    apply_variable_setup,
     discover_mat_variables,
 )
 from neuroscope.memory.project_store import ProjectStore
 from neuroscope.signal_sources import SignalSourceRegistry, SignalSubplot
 from neuroscope.ui.analysis_library import LibraryStatus
+from neuroscope.ui.dataset_setup import DatasetSetupWizard
 from neuroscope.ui.filter_dialog import FilterConfigurationDialog
 from neuroscope.ui.main_window import MainWindow
 
@@ -82,7 +81,7 @@ def test_filter_dialog_requires_explicit_parameters_and_shows_optional_response(
         default_channels=(1,),
         default_interval=SampleWindow(100, 1000),
     )
-    assert dialog.run_button.isEnabled()
+    assert not dialog.run_button.isEnabled()
     assert dialog.selected_channels() == (1,)
     assert dialog.selected_interval() == SampleWindow(100, 1000)
 
@@ -90,6 +89,7 @@ def test_filter_dialog_requires_explicit_parameters_and_shows_optional_response(
     dialog.cutoff_edit.setText("20")
     dialog.order_edit.setText("4")
     dialog.mode_box.setCurrentIndex(dialog.mode_box.findData("zero_phase"))
+    assert dialog.run_button.isEnabled()
     parameters = dialog.parameters()
     assert parameters == SignalFilterParameters(
         filter_type="lowpass", mode="zero_phase", cutoff_hz=20.0, order=4
@@ -107,7 +107,96 @@ def test_filter_dialog_disables_run_when_rate_is_unknown(app, tmp_path):
     source = registry.register(_prepared(tmp_path, rate=None))
     dialog = FilterConfigurationDialog(source)
     assert not dialog.run_button.isEnabled()
-    assert "confirmed sampling rate" in dialog.metadata_status.text()
+    assert "confirmed, finite sampling rate" in dialog.metadata_status.text()
+    dialog.sampling_rate_edit.setText("1000")
+    dialog.confirm_sampling_rate_button.click()
+    assert dialog.sampling_rate_hz == 1000
+    assert not dialog.run_button.isEnabled()
+    dialog.filter_type_box.setCurrentIndex(dialog.filter_type_box.findData("lowpass"))
+    dialog.cutoff_edit.setText("20")
+    dialog.order_edit.setText("2")
+    dialog.mode_box.setCurrentIndex(dialog.mode_box.findData("causal"))
+    assert dialog.run_button.isEnabled()
+    dialog.close()
+
+
+def test_filter_dialog_inline_metadata_confirmation_updates_source_and_enables_run(
+    app, tmp_path
+):
+    window = MainWindow()
+    window._activate_project_store(ProjectStore(tmp_path / "project"))
+    prepared = _prepared(tmp_path)
+    profile = prepared.profile.model_copy(
+        update={
+            "confirmed_fields": ["channel_axis", "time_axis", "units"],
+            "inferred_fields": ["signal_kind", "sampling_rate_hz"],
+            "metadata_provenance": {
+                "signal_kind": "suggested from variable name",
+                "sampling_rate_hz": "imported from MATLAB variable metadata",
+            },
+        }
+    )
+    prepared.exploration.update_profile(profile)
+    source = window.signal_sources.register(prepared)
+    dialog = FilterConfigurationDialog(
+        source,
+        default_channels=(1,),
+        metadata_update=lambda field, value: window._update_filter_source_metadata(
+            source, field, value
+        ),
+    )
+    assert not dialog.run_button.isEnabled()
+    assert "suggested from variable name" in dialog.signal_kind_status.text()
+    assert "imported from MATLAB variable metadata" in dialog.sampling_rate_status.text()
+
+    dialog.confirm_signal_kind_button.click()
+    assert not dialog.run_button.isEnabled()
+    dialog.confirm_sampling_rate_button.click()
+    assert not dialog.run_button.isEnabled()
+    dialog.filter_type_box.setCurrentIndex(dialog.filter_type_box.findData("lowpass"))
+    dialog.cutoff_edit.setText("20")
+    dialog.order_edit.setText("2")
+    dialog.mode_box.setCurrentIndex(dialog.mode_box.findData("causal"))
+    assert dialog.run_button.isEnabled()
+    saved = window.store.load_profile()
+    assert saved is not None
+    assert {"signal_kind", "sampling_rate_hz"}.issubset(saved.confirmed_fields)
+    assert saved.metadata_provenance["signal_kind"].startswith("researcher-entered")
+    assert saved.metadata_provenance["sampling_rate_hz"].startswith("researcher-entered")
+    dialog.close()
+    window.close()
+
+
+def test_filter_dialog_interval_modes_channel_actions_and_seconds_mapping(app, tmp_path):
+    registry = SignalSourceRegistry(DatasetStore())
+    source = registry.register(
+        _prepared(tmp_path, samples=2000), sample_origin=900
+    )
+    dialog = FilterConfigurationDialog(
+        source,
+        default_channels=(1,),
+        default_interval=SampleWindow(100, 300),
+    )
+    assert dialog.selected_interval() == SampleWindow(100, 300)
+    dialog.interval_mode_box.setCurrentIndex(dialog.interval_mode_box.findData("entire"))
+    assert dialog.selected_interval() == SampleWindow(0, 2000)
+    dialog.interval_mode_box.setCurrentIndex(dialog.interval_mode_box.findData("custom"))
+    dialog.start_edit.setText("10")
+    dialog.stop_edit.setText("110")
+    assert dialog.selected_interval() == SampleWindow(10, 110)
+    seconds_index = dialog.interval_units_box.findData("seconds")
+    dialog.interval_units_box.setCurrentIndex(seconds_index)
+    assert dialog.start_edit.text() == "0.01"
+    assert dialog.stop_edit.text() == "0.11"
+    dialog.start_edit.setText("0.111")
+    dialog.stop_edit.setText("0.251")
+    assert dialog.selected_interval() == SampleWindow(111, 251)
+    assert source.sample_origin == 900
+
+    dialog.channel_selection.select_all_button.click()
+    assert dialog.selected_channels() == (0, 1)
+    dialog.channel_selection.clear_button.click()
+    assert dialog.selected_channels() == ()
     dialog.close()
 
 
@@ -196,32 +285,57 @@ def test_filtering_is_registered_in_analysis_library_and_not_listed_as_future(ap
 
 
 def test_production_library_opens_and_runs_filter_on_official_demo(app, tmp_path, monkeypatch):
-    """Exercise MainWindow startup, the actual library action, and a real demo source."""
+    """Exercise wizard confirmation, MainWindow startup, library, and filter execution."""
     repository = Path(__file__).resolve().parents[1]
     demo_path = repository / "examples" / "synthetic_neural_recording" / "demo_recording.mat"
+    import neuroscope.ui.main_window as main
+
+    original_format = QSettings.defaultFormat()
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / "settings"))
+    window = MainWindow()
+    window._activate_project_store(ProjectStore(tmp_path / "project"))
+    monkeypatch.setattr(
+        main.QFileDialog,
+        "getOpenFileName",
+        lambda *_args, **_kwargs: (str(demo_path), ""),
+    )
+
+    def configure_through_wizard(wizard):
+        row = next(
+            index for index, variable in enumerate(wizard.variables)
+            if variable.name == "channel_neural_data"
+        )
+        for index, item in enumerate(wizard.import_items):
+            item.setCheckState(Qt.Checked if index == row else Qt.Unchecked)
+        wizard.table.cellWidget(row, 6).setCurrentIndex(1)
+        kind = wizard.table.cellWidget(row, 4)
+        kind.setCurrentIndex(kind.findData("lfp"))
+        kind.setCurrentIndex(kind.findData("raw_voltage"))
+        wizard.table.cellWidget(row, 5).setText("30000")
+        wizard.open_box.setCurrentIndex(wizard.open_box.findData("channel_neural_data"))
+        wizard.accept()
+        return wizard.result()
+
+    monkeypatch.setattr(DatasetSetupWizard, "exec", configure_through_wizard)
+    window.load_dataset()
     neural = next(
         item for item in discover_mat_variables(demo_path)
         if item.name == "channel_neural_data"
     )
-    setup = VariableSetup(
-        neural,
-        signal_kind="raw_voltage",
-        sampling_rate_hz=30_000.0,
-        channel_axis=0,
-        units="uV",
-        confirmed=True,
+    assert window.active_dataset is not None
+    source_metadata = window.active_dataset.exploration.summary.metadata
+    assert source_metadata["signal_kind"].status is MetadataStatus.CONFIRMED
+    assert source_metadata["sampling_rate_hz"].status is MetadataStatus.CONFIRMED
+    assert source_metadata["sampling_rate_hz"].value == 30_000
+    saved_profile = next(
+        profile for profile in window.store.load_profiles()
+        if profile.dataset_path == "channel_neural_data"
     )
-    prepared = prepare_dataset(
-        demo_path,
-        variable_name=neural.name,
-        confirm_channel_axis=lambda _shape: 0,
-    )
-    assert prepared is not None
-    prepared = apply_variable_setup(prepared, setup)
-
-    window = MainWindow()
-    window._activate_project_store(ProjectStore(tmp_path / "project"))
-    window._commit_dataset(prepared)
+    assert {"signal_kind", "sampling_rate_hz"}.issubset(saved_profile.confirmed_fields)
+    original_preview = window.active_dataset.exploration.window(
+        SampleWindow(100, 120), channel_index=0
+    ).copy()
 
     assert window.operation_registry.get(OPERATION_ID).operation_id == OPERATION_ID
     window.analysis_library_button.click()
@@ -273,6 +387,7 @@ def test_production_library_opens_and_runs_filter_on_official_demo(app, tmp_path
             dialog.cutoff_edit.setText("4000")
             dialog.order_edit.setText("2")
             dialog.mode_box.setCurrentIndex(dialog.mode_box.findData("causal"))
+            assert dialog.run_button.isEnabled()
             dialog.run_button.click()
 
         QTimer.singleShot(0, configure_and_run)
@@ -299,7 +414,23 @@ def test_production_library_opens_and_runs_filter_on_official_demo(app, tmp_path
     assert derived.sample_origin == record.output.sample_interval.start
     assert derived.channel_count == 1
     assert any(item.source_id == derived.source_id for item in window.signal_subplots)
+    np.testing.assert_array_equal(
+        window.active_dataset.exploration.window(SampleWindow(100, 120), channel_index=0),
+        original_preview,
+    )
+    record_metadata = next(
+        item for item in record.context.metadata if item.name == "sampling_rate_hz"
+    )
+    assert record_metadata.value == 30_000
+    assert record_metadata.provenance == "researcher-entered or confirmed in Dataset Setup Wizard"
+    source = window.signal_sources.get(record.output.dataset_id)
+    window._update_filter_source_metadata(source, "sampling_rate_hz", 31_000.0)
+    assert source.profile.metadata.sampling_rate_hz == 31_000.0
+    assert record_metadata.value == 30_000
+    assert record_metadata.provenance == "researcher-entered or confirmed in Dataset Setup Wizard"
+    assert derived.profile.metadata.sampling_rate_hz == 30_000.0
     window.close()
+    QSettings.setDefaultFormat(original_format)
 
 
 def test_filter_dialog_sample_interval_is_half_open(app, tmp_path):
@@ -309,6 +440,9 @@ def test_filter_dialog_sample_interval_is_half_open(app, tmp_path):
         source,
         default_channels=(0,),
         default_interval=SampleWindow(10, 900),
+    )
+    dialog.interval_mode_box.setCurrentIndex(
+        dialog.interval_mode_box.findData("custom")
     )
     dialog.start_edit.setText("20")
     dialog.stop_edit.setText("800")

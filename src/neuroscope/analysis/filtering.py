@@ -111,6 +111,7 @@ class SignalFilterOutput(OperationModel):
     units_status: MetadataStatus
     prior_filtering_description: str | None = None
     prior_filtering_status: MetadataStatus
+    metadata_provenance: dict[str, str] = Field(default_factory=dict)
     filter_type: Literal["highpass", "lowpass", "bandpass", "notch"]
     mode: Literal["causal", "zero_phase"]
     parameters: SignalFilterParameters
@@ -303,6 +304,14 @@ def _execute_filter(
         if prior_filtering.status is MetadataStatus.CONFIRMED and prior_text
         else current_text
     )
+    metadata_provenance = {
+        item.name: item.provenance
+        for item in context.metadata
+        if item.provenance is not None
+    }
+    metadata_provenance["filtering_description"] = (
+        f"created by {OPERATION_ID} {OPERATION_VERSION}; execution {runtime.execution_id}"
+    )
     manifest = {
         "operation_id": OPERATION_ID,
         "operation_version": OPERATION_VERSION,
@@ -323,6 +332,7 @@ def _execute_filter(
         "units_status": metadata["units"].status.value,
         "prior_filtering_description": prior_text,
         "prior_filtering_status": prior_filtering.status.value,
+        "metadata_provenance": metadata_provenance,
         "filtering_description": filtering_description,
         "filtering_status": MetadataStatus.CONFIRMED.value,
         "parameters": parameters.model_dump(mode="json"),
@@ -360,6 +370,7 @@ def _execute_filter(
         units_status=units.status,
         prior_filtering_description=prior_text,
         prior_filtering_status=prior_filtering.status,
+        metadata_provenance=metadata_provenance,
         filter_type=parameters.filter_type,
         mode=parameters.mode,
         parameters=parameters,
